@@ -1,0 +1,313 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// 避免在 Node 环境真正加载 MediaPipe WASM 包
+vi.mock('@mediapipe/tasks-vision', () => ({
+  FilesetResolver: { forVisionTasks: vi.fn() },
+  HandLandmarker: { createFromOptions: vi.fn() },
+}));
+
+import { HandMotionTracker, MAX_PREDICTION_BRIDGE_MS } from '../handMotion';
+import { HandTracker } from '../handTracker';
+import { LandmarkLike } from '../projection';
+import { RawHandDetection } from '../workerProtocol';
+
+interface FakeVideo {
+  readyState: number;
+  videoWidth: number;
+  videoHeight: number;
+  currentTime: number;
+  srcObject: unknown;
+  play: () => Promise<void>;
+}
+
+interface TrackerInternals {
+  status: string;
+  stream: unknown;
+  inferenceMode: string;
+  landmarker: { detectForVideo: () => { landmarks: LandmarkLike[][] } } | null;
+  lumaCtx: { drawImage: () => void; getImageData: () => { data: Uint8ClampedArray } } | null;
+  analyzeLighting: () => void;
+}
+
+const VIEW = { width: 1280, height: 720, videoWidth: 640, videoHeight: 480 };
+
+/** 张开手掌的 21 点模板（四指伸直），可整体平移 */
+function openHand(offsetX = 0, offsetY = 0): LandmarkLike[] {
+  const pts: LandmarkLike[] = Array.from({ length: 21 }, () => ({
+    x: 0.5 + offsetX,
+    y: 0.5 + offsetY,
+  }));
+  const set = (i: number, x: number, y: number) => {
+    pts[i] = { x: x + offsetX, y: y + offsetY };
+  };
+  set(0, 0.5, 0.8); // wrist
+  set(5, 0.44, 0.58);
+  set(6, 0.43, 0.45);
+  set(7, 0.42, 0.36);
+  set(8, 0.42, 0.28);
+  set(9, 0.5, 0.56);
+  set(10, 0.5, 0.42);
+  set(12, 0.5, 0.24);
+  set(13, 0.56, 0.58);
+  set(14, 0.57, 0.45);
+  set(16, 0.58, 0.28);
+  set(17, 0.62, 0.62);
+  set(18, 0.64, 0.5);
+  set(20, 0.66, 0.36);
+  return pts;
+}
+
+/** 按目标「镜像后掌心 x」构造单手关键点 */
+function handAtMirroredX(mirroredX: number): LandmarkLike[] {
+  // mirroredPalmX = 1 - (lm[0].x + lm[9].x) * 0.5，模板中 lm[0].x = lm[9].x = 0.5
+  const rawPalmX = 1 - mirroredX;
+  return openHand(rawPalmX - 0.5);
+}
+
+function detection(landmarks: LandmarkLike[], score = 0.95): RawHandDetection {
+  return { landmarks, score };
+}
+
+function ingest(
+  tracker: HandMotionTracker,
+  nowMs: number,
+  detections: RawHandDetection[],
+): ReturnType<HandMotionTracker['ingestDetections']> {
+  return tracker.ingestDetections(
+    detections,
+    nowMs,
+    VIEW.videoWidth,
+    VIEW.videoHeight,
+    VIEW.width,
+    VIEW.height,
+  );
+}
+
+let frames: LandmarkLike[][] = [];
+let video: FakeVideo;
+let tracker: HandTracker;
+let internals: TrackerInternals;
+
+function makeTracker(lumaCtx: TrackerInternals['lumaCtx'] = null): void {
+  video = {
+    readyState: 4,
+    videoWidth: VIEW.videoWidth,
+    videoHeight: VIEW.videoHeight,
+    currentTime: 0,
+    srcObject: null,
+    play: async () => undefined,
+  };
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => lumaCtx,
+  };
+  vi.stubGlobal('document', { createElement: () => canvas });
+  tracker = new HandTracker(video as unknown as HTMLVideoElement);
+  internals = tracker as unknown as TrackerInternals;
+  internals.status = 'ready';
+  internals.stream = {};
+  // HALL-11 起推理模式显式区分 worker / main；测试使用主线程兼容模式
+  internals.inferenceMode = 'main';
+  internals.landmarker = {
+    detectForVideo: () => ({ landmarks: frames }),
+  };
+}
+
+/** 推进一帧视频时间，确保主线程模式不会因同一帧被跳过 */
+function advanceVideo(): void {
+  video.currentTime += 1 / 30;
+}
+
+describe('HandTracker 主线程模式下接入 HandMotionTracker', () => {
+  beforeEach(() => {
+    vi.stubGlobal('HTMLMediaElement', { HAVE_CURRENT_DATA: 2 });
+    frames = [];
+    makeTracker();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('高速挥动丢帧 16ms 时经主线程 detect 输出惯性补帧，方向与速度一致', () => {
+    frames = [openHand(0)];
+    advanceVideo();
+    tracker.detect(10_000, VIEW.width, VIEW.height);
+
+    frames = [openHand(0.12)];
+    advanceVideo();
+    const beforeDrop = tracker.detect(10_016, VIEW.width, VIEW.height)[0];
+    expect(beforeDrop).toBeTruthy();
+
+    frames = [];
+    advanceVideo();
+    const predicted = tracker.detect(10_032, VIEW.width, VIEW.height);
+
+    expect(predicted).toHaveLength(1);
+    expect(predicted[0].id).toBe('hand-0');
+    expect(predicted[0].predicted).toBe(true);
+    // 原始 x 增大 -> 镜像映射后视口 x 减小，预测应继续向左外推
+    expect(predicted[0].x).toBeLessThan(beforeDrop.x);
+    expect(tracker.getDiagnostics().predictedHands).toBe(1);
+  });
+
+  it('摄像头未就绪（status=idle）时始终返回空手部列表', () => {
+    internals.status = 'idle';
+    frames = [openHand()];
+    advanceVideo();
+    expect(tracker.detect(10_000, VIEW.width, VIEW.height)).toEqual([]);
+  });
+});
+
+describe('HandMotionTracker 运动模糊丢帧预测（95ms 桥接窗口）', () => {
+  it('丢帧 95ms（窗口边界）仍补帧，96ms 停止补帧', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    ingest(motion, 1000, [detection(openHand(0))]);
+    const before = ingest(motion, 1016, [detection(openHand(0.12))]).hands[0];
+    expect(before.predicted).toBe(false);
+
+    const at95 = ingest(motion, 1016 + MAX_PREDICTION_BRIDGE_MS, []);
+    expect(at95.hands).toHaveLength(1);
+    expect(at95.hands[0].predicted).toBe(true);
+
+    const at96 = ingest(motion, 1016 + MAX_PREDICTION_BRIDGE_MS + 1, []);
+    expect(at96.hands).toHaveLength(0);
+    expect(at96.distanceStatus).toBe('none');
+  });
+
+  it('静止手掌丢帧不补帧，避免错误外推', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    ingest(motion, 1000, [detection(openHand(0))]);
+    ingest(motion, 1016, [detection(openHand(0))]);
+    ingest(motion, 1032, [detection(openHand(0))]);
+
+    const lost = ingest(motion, 1048, []);
+    expect(lost.hands).toHaveLength(0);
+  });
+
+  it('重新捕获（>260ms 空洞）后不会因跨屏跳变误触发补帧', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    ingest(motion, 1000, [detection(openHand(0))]);
+    ingest(motion, 1000 + 300, [detection(openHand(0.3))]);
+    const lost = ingest(motion, 1000 + 316, []);
+    expect(lost.hands).toHaveLength(0);
+  });
+});
+
+describe('HandMotionTracker 双手交叉 ID 稳定性（槽位近邻分配）', () => {
+  it('双手相向移动且检测数组顺序互换时，hand-0 / hand-1 跟随空间近邻不漂移', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    const first = ingest(motion, 1000, [
+      detection(handAtMirroredX(0.25)),
+      detection(handAtMirroredX(0.75)),
+    ]);
+    expect(first.hands).toHaveLength(2);
+    const firstBySlot = Object.fromEntries(first.hands.map((h) => [h.id, h.x]));
+    expect(firstBySlot['hand-0']).toBeLessThan(firstBySlot['hand-1']);
+
+    // 双手向中间靠近（0.40 / 0.60），且检测数组顺序互换
+    const second = ingest(motion, 1016, [
+      detection(handAtMirroredX(0.6)),
+      detection(handAtMirroredX(0.4)),
+    ]);
+    const secondBySlot = Object.fromEntries(second.hands.map((h) => [h.id, h.x]));
+    expect(second.hands).toHaveLength(2);
+    // hand-0 仍对应左侧手，hand-1 对应右侧手；不因数组顺序互换而跳变
+    expect(secondBySlot['hand-0']).toBeLessThan(secondBySlot['hand-1']);
+    expect(Math.abs(secondBySlot['hand-0'] - firstBySlot['hand-0'])).toBeLessThan(600);
+  });
+
+  it('单帧完全交叉时槽位分配仍是候选的一一映射（不复制、不丢失）', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    const crossed = ingest(motion, 1000, [
+      detection(handAtMirroredX(0.65)),
+      detection(handAtMirroredX(0.35)),
+    ]);
+
+    expect(crossed.hands).toHaveLength(2);
+    expect(new Set(crossed.hands.map((h) => h.id)).size).toBe(2);
+    const left = crossed.hands.find((h) => h.x < VIEW.width / 2)!;
+    const right = crossed.hands.find((h) => h.x > VIEW.width / 2)!;
+    expect(left.id).toBe('hand-0');
+    expect(right.id).toBe('hand-1');
+  });
+
+  it('单手中断 450ms 内吸附最近活跃槽位，超时后回落到 hand-0', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    ingest(motion, 1000, [
+      detection(handAtMirroredX(0.25)),
+      detection(handAtMirroredX(0.75)),
+    ]);
+
+    const nearRight = ingest(motion, 1050, [detection(handAtMirroredX(0.78))]);
+    expect(nearRight.hands).toHaveLength(1);
+    expect(nearRight.hands[0].id).toBe('hand-1');
+
+    const stale = ingest(motion, 1501, [detection(handAtMirroredX(0.78))]);
+    expect(stale.hands).toHaveLength(1);
+    expect(stale.hands[0].id).toBe('hand-0');
+  });
+});
+
+describe('HandTracker 弱光 / 距离诊断阈值', () => {
+  let lumaValue = 150;
+  const lumaCtx = {
+    drawImage: () => undefined,
+    getImageData: () => {
+      const data = new Uint8ClampedArray(32 * 24 * 4);
+      for (let i = 0; i < data.length; i += 4) {
+        data[i] = lumaValue;
+        data[i + 1] = lumaValue;
+        data[i + 2] = lumaValue;
+        data[i + 3] = 255;
+      }
+      return { data };
+    },
+  };
+
+  beforeEach(() => {
+    vi.stubGlobal('HTMLMediaElement', { HAVE_HIDDEN: 1, HAVE_CURRENT_DATA: 2 });
+    frames = [];
+    makeTracker(lumaCtx);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    [30, 'dark'],
+    [60, 'dim'],
+    [150, 'good'],
+    [240, 'overexposed'],
+  ])('平均亮度 %i 判定为 %s', (luma, expected) => {
+    lumaValue = luma;
+    internals.analyzeLighting();
+    expect(tracker.getDiagnostics().lightingStatus).toBe(expected);
+    expect(tracker.getDiagnostics().lightingLuma).toBe(luma);
+  });
+
+  it('手掌比例过小 / 过大时分别提示偏远与偏近，无手时提示 none', () => {
+    const far = openHand();
+    far[0] = { x: 0.5, y: 0.8 };
+    far[9] = { x: 0.52, y: 0.8 };
+    frames = [far];
+    advanceVideo();
+    tracker.detect(10_000, VIEW.width, VIEW.height);
+    expect(tracker.getDiagnostics().distanceStatus).toBe('too_far');
+
+    const close = openHand();
+    close[0] = { x: 0.5, y: 0.9 };
+    close[9] = { x: 0.5, y: 0.55 };
+    frames = [close];
+    advanceVideo();
+    tracker.detect(10_016, VIEW.width, VIEW.height);
+    expect(tracker.getDiagnostics().distanceStatus).toBe('too_close');
+
+    frames = [];
+    advanceVideo();
+    tracker.detect(10_032, VIEW.width, VIEW.height);
+    expect(tracker.getDiagnostics().distanceStatus).toBe('none');
+  });
+});

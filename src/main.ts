@@ -376,6 +376,11 @@ function markSegSelected(container: HTMLElement, value: string): void {
   });
 }
 
+// E2E 测试桥：仅在开发服务器且显式携带 ?e2e=1 时按需加载，生产构建不包含该入口
+if (import.meta.env.DEV && new URLSearchParams(window.location.search).has('e2e')) {
+  void import('./game/testBridge').then(({ installTestBridge }) => installTestBridge(engine));
+}
+
 function updateSettings(patch: Partial<UserSettings>): void {
   settings = { ...settings, ...patch };
   saveSettings(settings);
