@@ -51,13 +51,40 @@
       <!-- 实时视觉识别诊断面板（在设置中开关） -->
       <aside id="diagnostics-panel" class="diagnostics-panel hidden">
         <div class="diag-title">📡 识别诊断</div>
+        <div class="diag-row"><span>推理线程</span><strong id="diag-thread">--</strong></div>
+        <div class="diag-row"><span>渲染帧率</span><strong id="diag-render-fps">--</strong></div>
         <div class="diag-row"><span>视觉帧率</span><strong id="diag-fps">--</strong></div>
         <div class="diag-row"><span>推理耗时</span><strong id="diag-ms">--</strong></div>
+        <div class="diag-row"><span>性能档位</span><strong id="diag-tier">全速原生</strong></div>
+        <div class="diag-row"><span>采样尺寸</span><strong id="diag-res">--</strong></div>
         <div class="diag-row"><span>算力后端</span><strong id="diag-delegate">--</strong></div>
         <div class="diag-row"><span>环境光线</span><strong id="diag-light">--</strong></div>
         <div class="diag-row"><span>手部距离</span><strong id="diag-dist">--</strong></div>
         <div class="diag-row"><span>追踪手数</span><strong id="diag-hands">0</strong></div>
+        <button id="btn-sim-slow" class="diag-sim-btn" title="注入模拟延迟以测试 2 秒自动降档">
+          🧪 模拟弱算力：关
+        </button>
       </aside>
+
+      <!-- 3 秒交互式手势校准引导浮层 -->
+      <section id="calibration-overlay" class="calibration-overlay hidden" aria-live="polite">
+        <div class="calibration-card">
+          <div class="cal-top-row">
+            <div class="cal-steps">
+              <span class="cal-step" id="cal-step-1">① 挥手出刀</span>
+              <span class="cal-step" id="cal-step-2">② 握拳护盾</span>
+              <span class="cal-step" id="cal-step-3">③ 站位光线</span>
+            </div>
+            <button id="btn-skip-calibration" class="btn-ghost btn-sm">跳过校准 (Esc)</button>
+          </div>
+          <div class="cal-headline" id="cal-headline">① 挥手划过中间测试靶</div>
+          <div class="cal-subtext" id="cal-subtext">张开手掌或伸出食指快速划过中央西瓜靶</div>
+          <div class="cal-env-row">
+            <span class="cal-env-pill green" id="cal-light-pill">🟢 光线检测中</span>
+            <span class="cal-env-pill green" id="cal-dist-pill">🟢 站位检测中</span>
+          </div>
+        </div>
+      </section>
 
       <!-- 首次启动引导浮层 -->
       <div id="camera-banner" class="camera-banner">
@@ -153,13 +180,14 @@
                 <input id="chk-skeleton" type="checkbox" />
               </label>
               <label class="toggle-item">
-                <span>📡 显示实时识别诊断面板（FPS / 延迟 / 亮度）</span>
+                <span>📡 显示实时识别诊断面板（线程 / FPS / 降档）</span>
                 <input id="chk-diagnostics" type="checkbox" />
               </label>
             </div>
           </div>
           <div class="modal-footer">
             <span class="version-tag" id="version-tag">v1.0.0</span>
+            <button id="btn-rerun-calibration" class="btn-ghost btn-sm">🎯 3 秒手势校准</button>
             <button class="btn-primary" data-close="settings-modal">完成</button>
           </div>
         </div>

@@ -11,10 +11,15 @@ src/
 ├── config/
 │   └── gameConfig.ts        # 单一配置中心：版本号、模式参数、刀光皮肤、灵敏度/画质档位、成就定义
 ├── vision/
-│   ├── oneEuroFilter.ts     # 1€ 自适应低延迟滤波器（静止抑抖 + 高速低拖影）
-│   ├── projection.ts        # 纯函数几何层：cover 像素对齐投影、省力映射、逐指弯曲握拳算法
-│   ├── handTracker.ts       # MediaPipe 生命周期、近邻槽位匹配、95ms 运动模糊补帧、光线/延迟诊断
-│   └── __tests__/           # 识别几何与滤波单元测试
+│   ├── oneEuroFilter.ts       # 1€ 自适应低延迟滤波器（静止抑抖 + 高速低拖影）
+│   ├── projection.ts          # 纯函数几何层：cover 像素对齐投影、省力映射、逐指弯曲握拳算法
+│   ├── workerProtocol.ts      # Web Worker 消息协议与 OffscreenCanvas + ImageBitmap 能力探测
+│   ├── handWorker.ts          # 独立 ES Module Worker 离屏推理线程（MediaPipe HandLandmarker）
+│   ├── adaptivePerformance.ts # 自适应性能降级状态机（>28ms 或 <22 FPS 持续 2s 自动降采样/跳帧）
+│   ├── handMotion.ts          # 双手槽位近邻分配、1€ 滤波与 95ms 运动模糊惯性预测补帧
+│   ├── calibration.ts         # 3 秒交互式手势校准引导状态机（出刀 -> 握拳护盾 -> 光线站位绿灯）
+│   ├── handTracker.ts         # Worker/主线程双模调度、零拷贝帧传输、弱算力模拟与诊断统计
+│   └── __tests__/             # 投影、滤波、自适应降级、补帧边界与校准单元测试
 ├── game/
 │   ├── types.ts             # 全局领域模型
 │   ├── storage.ts           # 版本化本地存档（Settings + PlayerProfile + 成就评估 + 段位计算）
