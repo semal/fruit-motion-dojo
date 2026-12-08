@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="theme-color" content="#3c2112" />
+    <meta name="description" content="基于浏览器本地 MediaPipe 视觉识别的零外设体感切水果游戏：双手挥砍、握拳弹飞炸弹、狂暴石榴连斩。" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🍉</text></svg>"
+    />
+    <title>体感切水果 · 经典木板道场</title>
+  </head>
+  <body>
+    <div id="app">
+      <video id="camera-video" playsinline muted autoplay></video>
+      <canvas id="game-canvas"></canvas>
+
+      <!-- 顶部 HUD -->
+      <header id="hud">
+        <div class="hud-left">
+          <div class="score-panel">
+            <div class="score-main">
+              <span class="score-icon">🍉</span>
+              <span id="score-value">0</span>
+            </div>
+            <div class="score-best">最高 <span id="best-value">0</span></div>
+          </div>
+          <div id="mode-badge" class="pill hidden">经典模式</div>
+          <div id="buff-bar" class="buff-bar"></div>
+        </div>
+
+        <div class="hud-center">
+          <div id="camera-status" class="status-pill">
+            <span class="status-dot" id="status-dot"></span>
+            <span id="status-text">鼠标模式 · 点击右下角开启摄像头体感</span>
+          </div>
+        </div>
+
+        <div class="hud-right">
+          <div id="lives-display" class="lives-display hidden" aria-label="生命值"></div>
+          <div id="timer-display" class="timer-display hidden">60.0s</div>
+          <button id="btn-pause" class="hud-icon-btn hidden" title="暂停/继续 (空格)">⏸️</button>
+        </div>
+      </header>
+
+      <!-- 成就解锁实时飘窗 -->
+      <div id="toast-container" class="toast-container"></div>
+
+      <!-- 实时视觉识别诊断面板（在设置中开关） -->
+      <aside id="diagnostics-panel" class="diagnostics-panel hidden">
+        <div class="diag-title">📡 识别诊断</div>
+        <div class="diag-row"><span>视觉帧率</span><strong id="diag-fps">--</strong></div>
+        <div class="diag-row"><span>推理耗时</span><strong id="diag-ms">--</strong></div>
+        <div class="diag-row"><span>算力后端</span><strong id="diag-delegate">--</strong></div>
+        <div class="diag-row"><span>环境光线</span><strong id="diag-light">--</strong></div>
+        <div class="diag-row"><span>手部距离</span><strong id="diag-dist">--</strong></div>
+        <div class="diag-row"><span>追踪手数</span><strong id="diag-hands">0</strong></div>
+      </aside>
+
+      <!-- 首次启动引导浮层 -->
+      <div id="camera-banner" class="camera-banner">
+        <div class="banner-text">
+          <strong>挥手即可切水果 · 零外设开玩</strong>
+          <span>支持双手十字斩、握拳弹飞炸弹、狂暴石榴连切（未开摄像头也可直接鼠标滑动试玩）</span>
+        </div>
+        <div class="banner-actions">
+          <button id="btn-enable-camera" class="btn-primary">📷 开启摄像头体感</button>
+          <button id="btn-dismiss-banner" class="btn-ghost">先用鼠标玩</button>
+        </div>
+      </div>
+
+      <!-- 右下角快捷控制栏 -->
+      <div id="controls-dock" class="controls-dock">
+        <button id="btn-camera-toggle" class="dock-btn" title="开启/关闭摄像头">
+          <span id="camera-btn-icon">📷</span>
+          <span id="camera-btn-label">开启体感</span>
+        </button>
+        <button id="btn-bg-mode" class="dock-btn" title="切换画面融合模式">
+          <span>🪵</span>
+          <span id="bg-mode-label">木板混合</span>
+        </button>
+        <button id="btn-profile" class="dock-btn" title="道场战绩与成就">
+          <span>🏆</span>
+          <span>战绩</span>
+        </button>
+        <button id="btn-settings" class="dock-btn" title="识别调优与刀光设置">
+          <span>⚙️</span>
+          <span>设置</span>
+        </button>
+        <button id="btn-help" class="dock-btn" title="玩法与体感技巧">
+          <span>❓</span>
+          <span>技巧</span>
+        </button>
+      </div>
+
+      <!-- 设置与识别调优抽屉弹窗 -->
+      <div id="settings-modal" class="modal hidden">
+        <div class="modal-card settings-card">
+          <div class="modal-header">
+            <h2>⚙️ 识别调优与道场设置</h2>
+            <button class="icon-close" data-close="settings-modal">✕</button>
+          </div>
+          <div class="modal-body settings-body">
+            <div class="setting-group">
+              <label>挥刀灵敏度（速度阈值 &amp; 滤波响应）</label>
+              <div class="seg-control" id="seg-sensitivity">
+                <button data-val="low">沉稳防误触</button>
+                <button data-val="medium">均衡推荐</button>
+                <button data-val="high">极速高敏</button>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>摄像头手部映射模式</label>
+              <div class="seg-control" id="seg-mapping">
+                <button data-val="exact">精准贴手（像素对齐）</button>
+                <button data-val="ergonomic">省力宽域（1.24× 范围）</button>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>摄像头采样画质（影响帧率与远距识别）</label>
+              <div class="seg-control" id="seg-quality">
+                <button data-val="fast">流畅 480p</button>
+                <button data-val="balanced">均衡 640p</button>
+                <button data-val="hd">高清 960p</button>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>道场刀光皮肤</label>
+              <div class="seg-control" id="seg-skin">
+                <button data-val="steel">❄️ 经典冷钢</button>
+                <button data-val="crimson">🔥 绯红烈焰</button>
+                <button data-val="bamboo">🎋 翠竹青锋</button>
+                <button data-val="thunder">⚡ 紫电雷鸣</button>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>主音量 <span id="volume-label">85%</span></label>
+              <div class="volume-row">
+                <button id="btn-mute-toggle" class="btn-ghost btn-sm">🔊 开启</button>
+                <input id="volume-slider" type="range" min="0" max="100" value="85" />
+              </div>
+            </div>
+
+            <div class="setting-group toggle-list">
+              <label class="toggle-item">
+                <span>🖐️ 显示 21 点手部骨骼叠加层（调试/展示）</span>
+                <input id="chk-skeleton" type="checkbox" />
+              </label>
+              <label class="toggle-item">
+                <span>📡 显示实时识别诊断面板（FPS / 延迟 / 亮度）</span>
+                <input id="chk-diagnostics" type="checkbox" />
+              </label>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <span class="version-tag" id="version-tag">v1.0.0</span>
+            <button class="btn-primary" data-close="settings-modal">完成</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 道场战绩与成就弹窗 -->
+      <div id="profile-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2>🏆 道场战绩与成就</h2>
+            <button class="icon-close" data-close="profile-modal">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="stats-summary" id="profile-stats"></div>
+            <h3 class="section-subtitle">道场成就（<span id="ach-count">0/8</span>）</h3>
+            <div class="ach-grid" id="ach-grid"></div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn-primary" data-close="profile-modal">关闭</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 玩法说明弹窗 -->
+      <div id="help-modal" class="modal hidden">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2>🥋 体感切水果 · 道场秘籍</h2>
+            <button class="icon-close" data-close="help-modal">✕</button>
+          </div>
+          <div class="modal-body">
+            <div class="tip-grid">
+              <div class="tip-item">
+                <div class="tip-icon">✋</div>
+                <div>
+                  <h3>挥手即斩（零鼠标）</h3>
+                  <p>张开手或伸出食指快速挥动即可出刀。主菜单与结算页直接挥手切开悬浮水果就能开局/重开！</p>
+                </div>
+              </div>
+              <div class="tip-item">
+                <div class="tip-icon">✊</div>
+                <div>
+                  <h3>握拳护盾 · 弹飞炸弹</h3>
+                  <p>看到炸弹飞来？迅速<strong>握紧拳头</strong>激活金色道场护盾，直接把炸弹安全弹飞并获得 +2 分！</p>
+                </div>
+              </div>
+              <div class="tip-item">
+                <div class="tip-icon">⚔️</div>
+                <div>
+                  <h3>双手合斩 · 十字暴击</h3>
+                  <p>同时举起双手挥砍，当两道刀光交叉或同步命中时，触发「双刀合斩」额外 +5 分与金色剑气！</p>
+                </div>
+              </div>
+              <div class="tip-item">
+                <div class="tip-icon">💥</div>
+                <div>
+                  <h3>狂暴石榴 · 疯狂连斩</h3>
+                  <p>切中红宝石大石榴会进入 1.65 秒极慢动作，在倒计时内疯狂来回挥砍叠加连斩暴击分！</p>
+                </div>
+              </div>
+              <div class="tip-item">
+                <div class="tip-icon">❄️</div>
+                <div>
+                  <h3>冰霜香蕉 &amp; 黄金杨桃</h3>
+                  <p>冰霜香蕉触发 5.5 秒子弹时间；黄金杨桃触发 5.5 秒双倍得分水果喷泉（零炸弹）！</p>
+                </div>
+              </div>
+              <div class="tip-item">
+                <div class="tip-icon">💡</div>
+                <div>
+                  <h3>最佳识别环境建议</h3>
+                  <p>距离摄像头 0.6~1.4 米、保持面部与手部光线明亮。可在「设置」里开启省力宽域映射或高敏模式。</p>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn-primary" data-close="help-modal">知道了，开切！</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

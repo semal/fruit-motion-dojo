@@ -1,0 +1,740 @@
+import { BLADE_SKINS, MODE_META } from '../config/gameConfig';
+import { computeVideoCoverRect } from '../vision/projection';
+import { BladeTrackState } from './blade';
+import { drawFruitArt, drawSlicedFruitHalf } from './fruits';
+import {
+  BgMode,
+  BladeSkinId,
+  FloatingText,
+  FruitEntity,
+  GameMode,
+  GameState,
+  JuiceParticle,
+  JuiceStain,
+  MenuTarget,
+  RunSummary,
+  Shockwave,
+  SlicedHalf,
+  TrackedHand,
+} from './types';
+
+// MediaPipe 21 关键点骨骼连线定义
+const HAND_CONNECTIONS: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
+export interface RenderContextData {
+  width: number;
+  height: number;
+  timeSec: number;
+  nowMs: number;
+  bgMode: BgMode;
+  bladeSkin: BladeSkinId;
+  showSkeleton: boolean;
+  video: HTMLVideoElement | null;
+  videoReady: boolean;
+  gameState: GameState;
+  gameMode: GameMode;
+  runSummary: RunSummary | null;
+  frostRemaining: number;
+  frenzyRemaining: number;
+  flashAlpha: number;
+  flashColor: string;
+  shakeX: number;
+  shakeY: number;
+  fruits: FruitEntity[];
+  halves: SlicedHalf[];
+  particles: JuiceParticle[];
+  stains: JuiceStain[];
+  texts: FloatingText[];
+  shockwaves: Shockwave[];
+  menuTargets: MenuTarget[];
+  bladeTracks: BladeTrackState[];
+  hands: TrackedHand[];
+  comboHeat: number;
+}
+
+export class GameRenderer {
+  private woodCanvas: HTMLCanvasElement;
+  private woodWidth = 0;
+  private woodHeight = 0;
+
+  constructor() {
+    this.woodCanvas = document.createElement('canvas');
+  }
+
+  private ensureWoodTexture(width: number, height: number): void {
+    if (this.woodWidth === width && this.woodHeight === height) return;
+    this.woodWidth = width;
+    this.woodHeight = height;
+    this.woodCanvas.width = width;
+    this.woodCanvas.height = height;
+
+    const ctx = this.woodCanvas.getContext('2d');
+    if (!ctx) return;
+
+    const baseGrad = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.45,
+      Math.min(width, height) * 0.1,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.78,
+    );
+    baseGrad.addColorStop(0, '#5a331a');
+    baseGrad.addColorStop(0.55, '#3e2110');
+    baseGrad.addColorStop(1, '#201007');
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, width, height);
+
+    const plankCount = Math.max(5, Math.round(height / 125));
+    const plankH = height / plankCount;
+    for (let i = 0; i < plankCount; i++) {
+      const y = i * plankH;
+      const shade = i % 2 === 0 ? 'rgba(255, 195, 130, 0.035)' : 'rgba(0, 0, 0, 0.08)';
+      ctx.fillStyle = shade;
+      ctx.fillRect(0, y, width, plankH);
+
+      ctx.strokeStyle = 'rgba(25, 10, 3, 0.16)';
+      ctx.lineWidth = 1.3;
+      const grainLines = 9;
+      for (let g = 0; g < grainLines; g++) {
+        const gy = y + ((g + 0.5) / grainLines) * plankH;
+        const amp = 3 + ((i * 7 + g * 3) % 5);
+        const freq = 0.004 + (g % 3) * 0.0015;
+        ctx.beginPath();
+        for (let x = 0; x <= width; x += 28) {
+          const wy = gy + Math.sin(x * freq + i * 2.1 + g) * amp;
+          if (x === 0) ctx.moveTo(x, wy);
+          else ctx.lineTo(x, wy);
+        }
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = 'rgba(10, 4, 1, 0.52)';
+      ctx.fillRect(0, y, width, 3);
+      ctx.fillStyle = 'rgba(255, 210, 150, 0.07)';
+      ctx.fillRect(0, y + 3, width, 1.5);
+    }
+
+    const vignette = ctx.createRadialGradient(
+      width * 0.5,
+      height * 0.5,
+      Math.min(width, height) * 0.25,
+      width * 0.5,
+      height * 0.5,
+      Math.max(width, height) * 0.72,
+    );
+    vignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
+    vignette.addColorStop(1, 'rgba(12, 5, 2, 0.58)');
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  public render(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, shakeX, shakeY } = data;
+    this.ensureWoodTexture(width, height);
+
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+
+    this.drawBackground(ctx, data);
+    this.drawJuiceStains(ctx, data.stains);
+
+    if (data.showSkeleton) {
+      this.drawHandSkeletons(ctx, data.hands);
+    }
+
+    if (data.gameState === 'menu') {
+      this.drawMenuOverlay(ctx, data);
+    } else if (data.gameState === 'gameover') {
+      this.drawGameOverOverlay(ctx, data);
+    }
+
+    for (const target of data.menuTargets) {
+      if (!target.sliced) {
+        this.drawMenuTarget(ctx, target, data.timeSec);
+      }
+    }
+
+    for (const h of data.halves) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, h.alpha);
+      ctx.translate(h.x, h.y);
+      ctx.rotate(h.rotation);
+      drawSlicedFruitHalf(ctx, h.kind, h.radius, h.sliceAngle, h.side, data.timeSec);
+      ctx.restore();
+    }
+
+    for (const f of data.fruits) {
+      ctx.save();
+      ctx.translate(f.x, f.y);
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
+      ctx.shadowBlur = 16;
+      ctx.shadowOffsetY = 8;
+
+      if (f.multiSliceActive) {
+        const pulseScale = 1.08 + Math.sin(data.timeSec * 28) * 0.07;
+        ctx.scale(pulseScale, pulseScale);
+      }
+
+      ctx.rotate(f.rotation);
+      drawFruitArt(ctx, f.kind, f.radius, data.timeSec, Boolean(f.multiSliceActive));
+      ctx.restore();
+
+      if (f.multiSliceActive && f.multiSliceHits) {
+        this.drawPomegranateRushOverlay(ctx, f);
+      }
+    }
+
+    this.drawShockwaves(ctx, data.shockwaves);
+    this.drawParticles(ctx, data.particles);
+    this.drawBlades(ctx, data);
+    this.drawHandIndicators(ctx, data);
+    this.drawBuffVignette(ctx, data);
+    this.drawFloatingTexts(ctx, data.texts);
+
+    if (data.gameState === 'paused') {
+      this.drawPausedOverlay(ctx, data);
+    }
+
+    if (data.flashAlpha > 0.01) {
+      ctx.fillStyle = data.flashColor;
+      ctx.globalAlpha = data.flashAlpha;
+      ctx.fillRect(-30, -30, width + 60, height + 60);
+      ctx.globalAlpha = 1;
+    }
+
+    ctx.restore();
+  }
+
+  private drawBackground(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, bgMode, video, videoReady } = data;
+
+    if (videoReady && video && bgMode !== 'wood') {
+      const { dx, dy, dw, dh } = computeVideoCoverRect(
+        video.videoWidth,
+        video.videoHeight,
+        width,
+        height,
+      );
+
+      ctx.save();
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, dx, dy, dw, dh);
+      ctx.restore();
+
+      if (bgMode === 'blend') {
+        ctx.save();
+        ctx.globalAlpha = 0.62;
+        ctx.drawImage(this.woodCanvas, 0, 0);
+        ctx.restore();
+
+        ctx.fillStyle = 'rgba(26, 12, 4, 0.24)';
+        ctx.fillRect(0, 0, width, height);
+      } else {
+        const vig = ctx.createRadialGradient(
+          width * 0.5,
+          height * 0.5,
+          Math.min(width, height) * 0.35,
+          width * 0.5,
+          height * 0.5,
+          Math.max(width, height) * 0.75,
+        );
+        vig.addColorStop(0, 'rgba(0,0,0,0)');
+        vig.addColorStop(1, 'rgba(20, 9, 3, 0.45)');
+        ctx.fillStyle = vig;
+        ctx.fillRect(0, 0, width, height);
+      }
+    } else {
+      ctx.drawImage(this.woodCanvas, 0, 0);
+    }
+  }
+
+  private drawHandSkeletons(ctx: CanvasRenderingContext2D, hands: TrackedHand[]): void {
+    for (const hand of hands) {
+      if (!hand.skeleton || hand.skeleton.length < 21) continue;
+      ctx.save();
+      ctx.strokeStyle = hand.gesture === 'fist' ? 'rgba(255, 209, 102, 0.7)' : 'rgba(125, 211, 252, 0.65)';
+      ctx.lineWidth = 2.2;
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const pa = hand.skeleton[a];
+        const pb = hand.skeleton[b];
+        ctx.beginPath();
+        ctx.moveTo(pa.x, pa.y);
+        ctx.lineTo(pb.x, pb.y);
+        ctx.stroke();
+      }
+      for (let i = 0; i < hand.skeleton.length; i++) {
+        const pt = hand.skeleton[i];
+        ctx.fillStyle = i === 8 ? '#ffffff' : 'rgba(255, 246, 229, 0.8)';
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, i === 8 ? 5 : 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawPomegranateRushOverlay(ctx: CanvasRenderingContext2D, f: FruitEntity): void {
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    const remainRatio = Math.max(0, (f.multiSliceRemaining ?? 0) / 1.65);
+
+    ctx.strokeStyle = 'rgba(255, 214, 10, 0.9)';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.arc(0, 0, f.radius + 20, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * remainRatio);
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.font = '900 30px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#ffe28a';
+    ctx.shadowColor = 'rgba(0,0,0,0.9)';
+    ctx.shadowBlur = 12;
+    ctx.fillText(`狂斩 ${f.multiSliceHits} 刀!`, 0, -f.radius - 26);
+    ctx.restore();
+  }
+
+  private drawJuiceStains(ctx: CanvasRenderingContext2D, stains: JuiceStain[]): void {
+    for (const s of stains) {
+      ctx.save();
+      ctx.globalAlpha = s.alpha;
+      ctx.fillStyle = s.color;
+      ctx.beginPath();
+      ctx.arc(s.x, s.y, s.radius, 0, Math.PI * 2);
+      ctx.fill();
+      for (const sp of s.splats) {
+        ctx.beginPath();
+        ctx.arc(s.x + sp.dx, s.y + sp.dy, sp.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawMenuOverlay(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height } = data;
+    ctx.save();
+    ctx.textAlign = 'center';
+
+    const titleY = Math.max(118, height * 0.2);
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.7)';
+    ctx.shadowBlur = 18;
+    ctx.shadowOffsetY = 5;
+
+    ctx.font = `900 ${Math.min(60, Math.max(34, width * 0.048))}px "PingFang SC", "Microsoft YaHei", sans-serif`;
+    const grad = ctx.createLinearGradient(0, titleY - 40, 0, titleY + 20);
+    grad.addColorStop(0, '#fff7d6');
+    grad.addColorStop(0.5, '#f6c453');
+    grad.addColorStop(1, '#e07a16');
+    ctx.fillStyle = grad;
+    ctx.fillText('体感切水果 · 木板道场', width * 0.5, titleY);
+
+    ctx.shadowBlur = 8;
+    ctx.font = `600 ${Math.min(18, Math.max(13, width * 0.015))}px "PingFang SC", sans-serif`;
+    ctx.fillStyle = '#f3dfc1';
+    ctx.fillText('挥手切开下方任意模式即刻开局 · 握拳弹飞炸弹 · 狂斩石榴暴击', width * 0.5, titleY + 38);
+    ctx.restore();
+  }
+
+  private drawPausedOverlay(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height } = data;
+    ctx.save();
+    ctx.fillStyle = 'rgba(18, 9, 4, 0.65)';
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur = 16;
+    ctx.font = '900 52px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#ffe28a';
+    ctx.fillText('道场暂停', width * 0.5, height * 0.45);
+
+    ctx.font = '600 18px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#e7d2b5';
+    ctx.fillText('点击右上角「继续」或按空格键恢复战斗', width * 0.5, height * 0.45 + 46);
+    ctx.restore();
+  }
+
+  private drawGameOverOverlay(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, runSummary, gameMode } = data;
+    if (!runSummary) return;
+
+    ctx.save();
+    ctx.textAlign = 'center';
+
+    const topY = Math.max(104, height * 0.17);
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+    ctx.shadowBlur = 18;
+
+    ctx.font = `900 ${Math.min(50, Math.max(30, width * 0.044))}px "PingFang SC", sans-serif`;
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText(`${MODE_META[gameMode].name} · 道场结算`, width * 0.5, topY);
+
+    const cardW = Math.min(540, width - 40);
+    const hasNewAch = runSummary.newlyUnlocked.length > 0;
+    const cardH = hasNewAch ? 168 : 134;
+    const cx = (width - cardW) * 0.5;
+    const cy = topY + 20;
+
+    ctx.shadowBlur = 24;
+    ctx.fillStyle = 'rgba(26, 13, 6, 0.85)';
+    roundRect(ctx, cx, cy, cardW, cardH, 18);
+    ctx.fill();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(246, 196, 83, 0.6)';
+    ctx.stroke();
+
+    // 左侧评级印章 (S/A/B/C)
+    const rankColors: Record<RunSummary['rank'], string> = {
+      S: '#ffd60a',
+      A: '#ff6b6b',
+      B: '#4ade80',
+      C: '#7dd3fc',
+    };
+    const stampX = cx + 62;
+    const stampY = cy + 66;
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = rankColors[runSummary.rank];
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.arc(stampX, stampY, 34, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.font = '900 38px "PingFang SC", sans-serif';
+    ctx.fillStyle = rankColors[runSummary.rank];
+    ctx.fillText(runSummary.rank, stampX, stampY + 13);
+
+    // 得分与破纪录徽标
+    const infoCenterX = cx + cardW * 0.5 + 24;
+    ctx.font = '900 36px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#ffe28a';
+    ctx.fillText(`本局得分 ${runSummary.score}`, infoCenterX, cy + 52);
+
+    if (runSummary.isNewBest && runSummary.score > 0) {
+      ctx.font = '800 13px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#4ade80';
+      ctx.fillText('✨ NEW BEST 新纪录!', infoCenterX, cy + 74);
+    }
+
+    ctx.font = '600 14px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#e7d2b5';
+    const stats = `最高 ${runSummary.bestScore}  ·  切果 ${runSummary.slicedCount}  ·  连击 ${runSummary.maxCombo}x  ·  弹飞炸弹 ${runSummary.deflectedCount}`;
+    ctx.fillText(stats, infoCenterX, cy + 104);
+
+    if (hasNewAch) {
+      const titles = runSummary.newlyUnlocked.map((a) => `${a.icon} ${a.title}`).join('  ');
+      ctx.font = '700 14px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#ffd166';
+      ctx.fillText(`新解锁成就：${titles}`, width * 0.5, cy + 144);
+    }
+
+    ctx.font = '600 15px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#f6c453';
+    ctx.fillText('直接挥手切开下方水果即可再来一局', width * 0.5, cy + cardH + 28);
+
+    ctx.restore();
+  }
+
+  private drawMenuTarget(ctx: CanvasRenderingContext2D, target: MenuTarget, timeSec: number): void {
+    ctx.save();
+    ctx.translate(target.x, target.y);
+
+    ctx.save();
+    ctx.rotate(timeSec * 0.85);
+    ctx.strokeStyle = target.ringColor;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([14, 10]);
+    ctx.beginPath();
+    ctx.arc(0, 0, target.radius + 20, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+
+    const glow = ctx.createRadialGradient(0, 0, target.radius * 0.3, 0, 0, target.radius + 24);
+    glow.addColorStop(0, 'rgba(255, 224, 130, 0.25)');
+    glow.addColorStop(1, 'rgba(255, 224, 130, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(0, 0, target.radius + 24, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,0.45)';
+    ctx.shadowBlur = 16;
+    ctx.rotate(target.rotation);
+    drawFruitArt(ctx, target.kind, target.radius, timeSec, false);
+    ctx.restore();
+
+    ctx.textAlign = 'center';
+    ctx.shadowColor = 'rgba(0,0,0,0.85)';
+    ctx.shadowBlur = 10;
+    ctx.font = '800 19px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#fff6e5';
+    ctx.fillText(target.label, 0, target.radius + 50);
+
+    ctx.font = '500 12.5px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#e6c99f';
+    ctx.fillText(target.sublabel, 0, target.radius + 71);
+
+    ctx.restore();
+  }
+
+  private drawShockwaves(ctx: CanvasRenderingContext2D, shockwaves: Shockwave[]): void {
+    for (const sw of shockwaves) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, sw.alpha);
+      ctx.strokeStyle = sw.color;
+      ctx.lineWidth = sw.lineWidth;
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  private drawParticles(ctx: CanvasRenderingContext2D, particles: JuiceParticle[]): void {
+    for (const p of particles) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, p.alpha);
+      ctx.fillStyle = p.color;
+      if (p.spark) {
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 10;
+      }
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
+  private drawBlades(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const skin = BLADE_SKINS[data.bladeSkin] ?? BLADE_SKINS.steel;
+    let outerColor = skin.outerColor;
+    let glowColor = skin.glowColor;
+    let coreColor = skin.coreColor;
+
+    if (data.frenzyRemaining > 0) {
+      outerColor = '#ffd60a';
+      glowColor = '#ff9500';
+      coreColor = '#fffdf0';
+    } else if (data.frostRemaining > 0) {
+      outerColor = '#72efdd';
+      glowColor = '#00b4d8';
+      coreColor = '#ffffff';
+    } else if (data.comboHeat >= 3 && data.bladeSkin === 'steel') {
+      outerColor = '#ff6b6b';
+      glowColor = '#ff3b30';
+    }
+
+    for (const track of data.bladeTracks) {
+      const pts = track.points;
+      if (pts.length < 2) continue;
+
+      const leftOuter: Array<{ x: number; y: number }> = [];
+      const rightOuter: Array<{ x: number; y: number }> = [];
+      const leftCore: Array<{ x: number; y: number }> = [];
+      const rightCore: Array<{ x: number; y: number }> = [];
+
+      for (let i = 0; i < pts.length; i++) {
+        const curr = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(pts.length - 1, i + 1)];
+        let tx = next.x - prev.x;
+        let ty = next.y - prev.y;
+        const len = Math.hypot(tx, ty) || 1;
+        tx /= len;
+        ty /= len;
+        const nx = -ty;
+        const ny = tx;
+
+        const ageRatio = Math.max(0, 1 - (data.nowMs - curr.time) / 170);
+        const progress = i / (pts.length - 1);
+        const speedBoost = Math.min(1.5, 0.75 + curr.speed / 1900);
+        const taper = Math.pow(progress, 1.35) * (i === pts.length - 1 ? 0.55 : 1);
+        const outerHalf = taper * ageRatio * 13 * speedBoost;
+        const coreHalf = outerHalf * 0.42;
+
+        leftOuter.push({ x: curr.x + nx * outerHalf, y: curr.y + ny * outerHalf });
+        rightOuter.push({ x: curr.x - nx * outerHalf, y: curr.y - ny * outerHalf });
+        leftCore.push({ x: curr.x + nx * coreHalf, y: curr.y + ny * coreHalf });
+        rightCore.push({ x: curr.x - nx * coreHalf, y: curr.y - ny * coreHalf });
+      }
+
+      const drawRibbon = (
+        left: Array<{ x: number; y: number }>,
+        right: Array<{ x: number; y: number }>,
+      ) => {
+        ctx.beginPath();
+        ctx.moveTo(left[0].x, left[0].y);
+        for (let i = 1; i < left.length; i++) {
+          ctx.lineTo(left[i].x, left[i].y);
+        }
+        const tip = pts[pts.length - 1];
+        ctx.lineTo(tip.x, tip.y);
+        for (let i = right.length - 1; i >= 0; i--) {
+          ctx.lineTo(right[i].x, right[i].y);
+        }
+        ctx.closePath();
+        ctx.fill();
+      };
+
+      ctx.save();
+      const tail = pts[0];
+      const head = pts[pts.length - 1];
+
+      const outerGrad = ctx.createLinearGradient(tail.x, tail.y, head.x, head.y);
+      outerGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+      outerGrad.addColorStop(0.35, outerColor);
+      outerGrad.addColorStop(1, outerColor);
+      ctx.fillStyle = outerGrad;
+      ctx.globalAlpha = 0.8;
+      ctx.shadowColor = glowColor;
+      ctx.shadowBlur = 18;
+      drawRibbon(leftOuter, rightOuter);
+
+      const coreGrad = ctx.createLinearGradient(tail.x, tail.y, head.x, head.y);
+      coreGrad.addColorStop(0, 'rgba(255, 255, 255, 0)');
+      coreGrad.addColorStop(0.25, coreColor);
+      coreGrad.addColorStop(1, coreColor);
+      ctx.fillStyle = coreGrad;
+      ctx.globalAlpha = 0.96;
+      ctx.shadowBlur = 6;
+      drawRibbon(leftCore, rightCore);
+
+      ctx.restore();
+    }
+  }
+
+  private drawHandIndicators(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, hands, timeSec, bladeSkin } = data;
+    const skin = BLADE_SKINS[bladeSkin] ?? BLADE_SKINS.steel;
+
+    for (const hand of hands) {
+      ctx.save();
+      ctx.translate(hand.x, hand.y);
+
+      if (hand.gesture === 'fist') {
+        const shieldR = Math.max(46, Math.min(72, Math.min(width, height) * 0.085));
+        const grad = ctx.createRadialGradient(0, 0, shieldR * 0.2, 0, 0, shieldR);
+        grad.addColorStop(0, 'rgba(255, 224, 130, 0.35)');
+        grad.addColorStop(0.75, 'rgba(245, 158, 11, 0.22)');
+        grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, shieldR, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.rotate(timeSec * 3);
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 3.5;
+        ctx.setLineDash([12, 8]);
+        ctx.beginPath();
+        ctx.arc(0, 0, shieldR * 0.88, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.rotate(-timeSec * 3);
+        ctx.setLineDash([]);
+        ctx.font = '700 13px "PingFang SC", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#fff3b0';
+        ctx.shadowColor = 'rgba(0,0,0,0.85)';
+        ctx.shadowBlur = 6;
+        ctx.fillText('✊ 弹反护盾', 0, shieldR + 18);
+      } else {
+        const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 20);
+        g.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+        g.addColorStop(0.45, skin.outerColor);
+        g.addColorStop(1, 'rgba(56, 189, 248, 0)');
+        ctx.fillStyle = g;
+        ctx.globalAlpha = hand.predicted ? 0.65 : 0.95;
+        ctx.beginPath();
+        ctx.arc(0, 0, 20, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  private drawBuffVignette(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, frostRemaining, frenzyRemaining, timeSec } = data;
+
+    if (frostRemaining > 0) {
+      const intensity = Math.min(1, frostRemaining / 1.2) * (0.28 + Math.sin(timeSec * 5) * 0.05);
+      const grad = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.5,
+        Math.min(width, height) * 0.35,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.72,
+      );
+      grad.addColorStop(0, 'rgba(114, 239, 221, 0)');
+      grad.addColorStop(1, `rgba(56, 189, 248, ${intensity})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+    }
+
+    if (frenzyRemaining > 0) {
+      const intensity = Math.min(1, frenzyRemaining / 1.2) * (0.3 + Math.sin(timeSec * 9) * 0.08);
+      const grad = ctx.createRadialGradient(
+        width * 0.5,
+        height * 0.5,
+        Math.min(width, height) * 0.35,
+        width * 0.5,
+        height * 0.5,
+        Math.max(width, height) * 0.72,
+      );
+      grad.addColorStop(0, 'rgba(255, 214, 10, 0)');
+      grad.addColorStop(1, `rgba(255, 149, 0, ${intensity})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+    }
+  }
+
+  private drawFloatingTexts(ctx: CanvasRenderingContext2D, texts: FloatingText[]): void {
+    for (const t of texts) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, t.alpha);
+      ctx.translate(t.x, t.y);
+      ctx.scale(t.scale, t.scale);
+      ctx.textAlign = 'center';
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+      ctx.shadowBlur = 12;
+
+      ctx.font = '900 30px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.fillStyle = t.color;
+      ctx.fillText(t.text, 0, 0);
+
+      if (t.subtext) {
+        ctx.font = '700 16px "PingFang SC", sans-serif';
+        ctx.fillStyle = '#fff6e5';
+        ctx.fillText(t.subtext, 0, 24);
+      }
+      ctx.restore();
+    }
+  }
+}
+
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}

@@ -1,0 +1,218 @@
+export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
+
+export type GameMode = 'classic' | 'arcade' | 'zen';
+
+export type BgMode = 'blend' | 'wood' | 'camera';
+
+export type BladeSkinId = 'steel' | 'crimson' | 'bamboo' | 'thunder';
+
+export type SensitivityLevel = 'low' | 'medium' | 'high';
+
+export type QualityPreset = 'fast' | 'balanced' | 'hd';
+
+export type MappingMode = 'exact' | 'ergonomic';
+
+export type FruitKind =
+  | 'watermelon'
+  | 'orange'
+  | 'apple'
+  | 'banana'
+  | 'strawberry'
+  | 'pineapple'
+  | 'kiwi'
+  | 'frost_banana'
+  | 'golden_star'
+  | 'pomegranate'
+  | 'bomb';
+
+export type HandGestureMode = 'blade' | 'fist';
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface TrackedHand {
+  id: string; // 'hand-0' | 'hand-1'
+  x: number; // viewport pixel x
+  y: number; // viewport pixel y
+  gesture: HandGestureMode;
+  confidence: number;
+  palmRadiusNorm: number;
+  predicted: boolean;
+  /** 映射到视口坐标后的 21 个手部关键点（用于可选骨骼调试层） */
+  skeleton?: NormalizedPoint[];
+}
+
+export interface VisionDiagnostics {
+  fps: number;
+  inferenceMs: number;
+  lightingLuma: number;
+  lightingStatus: 'good' | 'dim' | 'dark' | 'overexposed' | 'unknown';
+  distanceStatus: 'ok' | 'too_close' | 'too_far' | 'none';
+  activeHands: number;
+  predictedHands: number;
+  delegate: 'GPU' | 'CPU' | 'none';
+}
+
+export interface UserSettings {
+  bgMode: BgMode;
+  bladeSkin: BladeSkinId;
+  sensitivity: SensitivityLevel;
+  quality: QualityPreset;
+  mappingMode: MappingMode;
+  volume: number; // 0..1
+  muted: boolean;
+  showSkeleton: boolean;
+  showDiagnostics: boolean;
+}
+
+export interface AchievementDef {
+  id: string;
+  title: string;
+  desc: string;
+  icon: string;
+}
+
+export interface PlayerProfile {
+  schemaVersion: number;
+  bestScores: Record<GameMode, number>;
+  totalGames: number;
+  totalSliced: number;
+  totalDeflected: number;
+  totalCrossSlashes: number;
+  bestCombo: number;
+  bestPomegranateHits: number;
+  unlockedAchievements: string[];
+}
+
+export interface FruitEntity {
+  id: number;
+  kind: FruitKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  rotation: number;
+  angularVelocity: number;
+  hasEnteredScreen: boolean;
+  deflected?: boolean;
+  spawnTime: number;
+  /** 石榴连切状态 */
+  multiSliceActive?: boolean;
+  multiSliceRemaining?: number;
+  multiSliceHits?: number;
+  lastMultiHitMs?: number;
+}
+
+export interface SlicedHalf {
+  kind: FruitKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  rotation: number;
+  angularVelocity: number;
+  sliceAngle: number;
+  side: 1 | -1;
+  alpha: number;
+}
+
+export interface JuiceParticle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  radius: number;
+  color: string;
+  alpha: number;
+  decay: number;
+  gravity: number;
+  spark?: boolean;
+}
+
+export interface JuiceStain {
+  x: number;
+  y: number;
+  radius: number;
+  color: string;
+  alpha: number;
+  seed: number;
+  splats: Array<{ dx: number; dy: number; r: number }>;
+}
+
+export interface FloatingText {
+  x: number;
+  y: number;
+  vy: number;
+  text: string;
+  subtext?: string;
+  color: string;
+  scale: number;
+  alpha: number;
+  life: number;
+  maxLife: number;
+}
+
+export interface Shockwave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  color: string;
+  alpha: number;
+  lineWidth: number;
+}
+
+export interface BladePoint {
+  x: number;
+  y: number;
+  time: number;
+  speed: number;
+}
+
+export interface MenuTarget {
+  id: 'start_classic' | 'start_arcade' | 'start_zen' | 'restart' | 'back_menu';
+  label: string;
+  sublabel: string;
+  kind: FruitKind;
+  x: number;
+  y: number;
+  baseY: number;
+  radius: number;
+  rotation: number;
+  ringColor: string;
+  sliced: boolean;
+}
+
+export interface RunSummary {
+  mode: GameMode;
+  score: number;
+  bestScore: number;
+  isNewBest: boolean;
+  rank: 'S' | 'A' | 'B' | 'C';
+  slicedCount: number;
+  maxCombo: number;
+  deflectedCount: number;
+  crossSlashCount: number;
+  newlyUnlocked: AchievementDef[];
+}
+
+export interface HudSnapshot {
+  state: GameState;
+  mode: GameMode;
+  score: number;
+  bestScore: number;
+  lives: number;
+  maxLives: number;
+  timeLeft: number;
+  frostRemaining: number;
+  frenzyRemaining: number;
+  pomegranateHits: number;
+  maxCombo: number;
+  slicedCount: number;
+  deflectedCount: number;
+  diagnostics: VisionDiagnostics;
+}

@@ -1,0 +1,1081 @@
+import { SoundEngine } from '../audio/soundEngine';
+import { MODE_META, SENSITIVITY_PROFILES } from '../config/gameConfig';
+import { HandTracker } from '../vision/handTracker';
+import { ActiveSliceSegment, BladeManager, segmentCircleIntersect } from './blade';
+import { FRUIT_SPECS } from './fruits';
+import { GameRenderer } from './renderer';
+import { WaveSpawner } from './spawner';
+import {
+  computeDojoRank,
+  loadProfile,
+  recordRunAndEvaluateAchievements,
+  saveProfile,
+} from './storage';
+import {
+  AchievementDef,
+  FloatingText,
+  FruitEntity,
+  FruitKind,
+  GameMode,
+  GameState,
+  HudSnapshot,
+  JuiceParticle,
+  JuiceStain,
+  MenuTarget,
+  PlayerProfile,
+  RunSummary,
+  Shockwave,
+  SlicedHalf,
+  TrackedHand,
+  UserSettings,
+} from './types';
+
+interface ComboBucket {
+  count: number;
+  lastHitMs: number;
+  x: number;
+  y: number;
+}
+
+const CLASSIC_MAX_LIVES = 3;
+const POMEGRANATE_RUSH_SEC = 1.65;
+
+export interface EngineCallbacks {
+  onHudUpdate?: (snap: HudSnapshot) => void;
+  onProfileChange?: (profile: PlayerProfile) => void;
+  onAchievementUnlocked?: (achievements: AchievementDef[]) => void;
+}
+
+export class GameEngine {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D;
+  private tracker: HandTracker;
+  private sound: SoundEngine;
+  private renderer = new GameRenderer();
+  private spawner = new WaveSpawner();
+  private blades = new BladeManager();
+
+  private settings: UserSettings;
+  private profile: PlayerProfile;
+  private callbacks: EngineCallbacks;
+
+  private width = window.innerWidth;
+  private height = window.innerHeight;
+  private dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+  private rafId = 0;
+  private lastFrameMs = 0;
+  private timeSec = 0;
+
+  private state: GameState = 'menu';
+  private mode: GameMode = 'classic';
+
+  private score = 0;
+  private lives = CLASSIC_MAX_LIVES;
+  private timeLeft = 60;
+  private maxCombo = 0;
+  private slicedCount = 0;
+  private deflectedCount = 0;
+  private crossSlashCount = 0;
+  private maxPomegranateHits = 0;
+  private comboHeat = 0;
+  private runSummary: RunSummary | null = null;
+
+  private frostRemaining = 0;
+  private frenzyRemaining = 0;
+
+  private flashAlpha = 0;
+  private flashColor = '#ffffff';
+  private shakeMag = 0;
+
+  private fruits: FruitEntity[] = [];
+  private halves: SlicedHalf[] = [];
+  private particles: JuiceParticle[] = [];
+  private stains: JuiceStain[] = [];
+  private texts: FloatingText[] = [];
+  private shockwaves: Shockwave[] = [];
+  private menuTargets: MenuTarget[] = [];
+  private hands: TrackedHand[] = [];
+
+  private comboBuckets = new Map<string, ComboBucket>();
+  private lastHandSliceTime = new Map<string, number>();
+  private lastCrossSlashMs = 0;
+  private pendingTransitionTimer = 0;
+  private pendingAction: (() => void) | null = null;
+
+  private pointerDown = false;
+  private pointerX = 0;
+  private pointerY = 0;
+  private pointerMoved = false;
+  private lastHudPushMs = 0;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    tracker: HandTracker,
+    sound: SoundEngine,
+    initialSettings: UserSettings,
+    callbacks: EngineCallbacks = {},
+  ) {
+    this.canvas = canvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('无法获取 Canvas 2D 上下文');
+    this.ctx = ctx;
+    this.tracker = tracker;
+    this.sound = sound;
+    this.settings = { ...initialSettings };
+    this.profile = loadProfile();
+    this.callbacks = callbacks;
+
+    this.applySettings(this.settings);
+    this.resize();
+    this.setupMenuTargets();
+    this.bindPointerFallback();
+  }
+
+  public getProfile(): PlayerProfile {
+    return this.profile;
+  }
+
+  public getState(): GameState {
+    return this.state;
+  }
+
+  public applySettings(next: UserSettings): void {
+    this.settings = { ...next };
+    const sens = SENSITIVITY_PROFILES[next.sensitivity];
+    this.blades.setMinSliceSpeed(sens.minSliceSpeed);
+    this.tracker.setSensitivity(next.sensitivity);
+    this.tracker.setMappingMode(next.mappingMode);
+    this.tracker.setIncludeSkeleton(next.showSkeleton);
+    void this.tracker.setQuality(next.quality);
+
+    this.sound.setEnabled(!next.muted);
+    this.sound.setVolume(next.volume);
+  }
+
+  public togglePause(): void {
+    if (this.state === 'playing') {
+      this.state = 'paused';
+      this.blades.clearAll();
+      this.pushHud(true);
+    } else if (this.state === 'paused') {
+      this.state = 'playing';
+      this.lastFrameMs = performance.now();
+      this.pushHud(true);
+    }
+  }
+
+  public pauseIfPlaying(): void {
+    if (this.state === 'playing') {
+      this.togglePause();
+    }
+  }
+
+  public returnToMenu(): void {
+    this.state = 'menu';
+    this.fruits = [];
+    this.pendingAction = null;
+    this.blades.clearAll();
+    this.setupMenuTargets();
+    this.pushHud(true);
+  }
+
+  public start(): void {
+    this.lastFrameMs = performance.now();
+    this.pushHud(true);
+    const loop = (nowMs: number) => {
+      this.tick(nowMs);
+      this.rafId = requestAnimationFrame(loop);
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  public stop(): void {
+    cancelAnimationFrame(this.rafId);
+  }
+
+  public resize(): void {
+    this.width = window.innerWidth;
+    this.height = window.innerHeight;
+    this.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.canvas.width = Math.floor(this.width * this.dpr);
+    this.canvas.height = Math.floor(this.height * this.dpr);
+    this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    if (this.state === 'menu') {
+      this.setupMenuTargets();
+    } else if (this.state === 'gameover') {
+      this.setupGameOverTargets();
+    }
+  }
+
+  private setupMenuTargets(): void {
+    const cy = Math.max(this.height * 0.54, 295);
+    const spread = Math.min(260, this.width * 0.27);
+    const r = Math.min(50, Math.max(36, Math.min(this.width, this.height) * 0.066));
+    this.menuTargets = [
+      {
+        id: 'start_classic',
+        label: '经典模式',
+        sublabel: '3 命 · 躲避或握拳弹飞炸弹',
+        kind: 'watermelon',
+        x: this.width * 0.5 - spread,
+        y: cy,
+        baseY: cy,
+        radius: r,
+        rotation: 0,
+        ringColor: '#4ade80',
+        sliced: false,
+      },
+      {
+        id: 'start_arcade',
+        label: '60秒街机',
+        sublabel: '限时冲分 · 道具石榴全开',
+        kind: 'golden_star',
+        x: this.width * 0.5,
+        y: cy,
+        baseY: cy,
+        radius: r,
+        rotation: 0,
+        ringColor: '#ffd166',
+        sliced: false,
+      },
+      {
+        id: 'start_zen',
+        label: '90秒禅意',
+        sublabel: '零炸弹纯享连击 · 舒压练手',
+        kind: 'kiwi',
+        x: this.width * 0.5 + spread,
+        y: cy,
+        baseY: cy,
+        radius: r,
+        rotation: 0,
+        ringColor: '#80ed99',
+        sliced: false,
+      },
+    ];
+  }
+
+  private setupGameOverTargets(): void {
+    const cy = Math.max(this.height * 0.71, 430);
+    const spread = Math.min(185, this.width * 0.22);
+    const r = Math.min(46, Math.max(36, Math.min(this.width, this.height) * 0.06));
+    this.menuTargets = [
+      {
+        id: 'restart',
+        label: '再来一局',
+        sublabel: `继续${MODE_META[this.mode].name}`,
+        kind: 'watermelon',
+        x: this.width * 0.5 - spread,
+        y: cy,
+        baseY: cy,
+        radius: r,
+        rotation: 0,
+        ringColor: '#4ade80',
+        sliced: false,
+      },
+      {
+        id: 'back_menu',
+        label: '切换模式',
+        sublabel: '返回道场主页',
+        kind: 'orange',
+        x: this.width * 0.5 + spread,
+        y: cy,
+        baseY: cy,
+        radius: r,
+        rotation: 0,
+        ringColor: '#fb8500',
+        sliced: false,
+      },
+    ];
+  }
+
+  private startGame(mode: GameMode): void {
+    this.mode = mode;
+    this.state = 'playing';
+    this.score = 0;
+    this.lives = CLASSIC_MAX_LIVES;
+    this.timeLeft = MODE_META[mode].durationSec;
+    this.maxCombo = 0;
+    this.slicedCount = 0;
+    this.deflectedCount = 0;
+    this.crossSlashCount = 0;
+    this.maxPomegranateHits = 0;
+    this.comboHeat = 0;
+    this.runSummary = null;
+    this.frostRemaining = 0;
+    this.frenzyRemaining = 0;
+    this.fruits = [];
+    this.menuTargets = [];
+    this.comboBuckets.clear();
+    this.lastHandSliceTime.clear();
+    this.spawner.reset();
+    this.sound.playStart();
+    this.pushHud(true);
+  }
+
+  private endGame(): void {
+    if (this.state === 'gameover') return;
+    this.state = 'gameover';
+
+    const { updated, isNewBest, newlyUnlocked } = recordRunAndEvaluateAchievements(this.profile, {
+      mode: this.mode,
+      score: this.score,
+      slicedCount: this.slicedCount,
+      maxCombo: this.maxCombo,
+      deflectedCount: this.deflectedCount,
+      crossSlashCount: this.crossSlashCount,
+      maxPomegranateHits: this.maxPomegranateHits,
+    });
+    this.profile = updated;
+    saveProfile(this.profile);
+    this.callbacks.onProfileChange?.(this.profile);
+
+    if (newlyUnlocked.length > 0) {
+      this.sound.playAchievement();
+      this.callbacks.onAchievementUnlocked?.(newlyUnlocked);
+    }
+
+    this.runSummary = {
+      mode: this.mode,
+      score: this.score,
+      bestScore: this.profile.bestScores[this.mode],
+      isNewBest,
+      rank: computeDojoRank(this.mode, this.score),
+      slicedCount: this.slicedCount,
+      maxCombo: this.maxCombo,
+      deflectedCount: this.deflectedCount,
+      crossSlashCount: this.crossSlashCount,
+      newlyUnlocked,
+    };
+
+    this.frostRemaining = 0;
+    this.frenzyRemaining = 0;
+    this.fruits = [];
+    this.comboBuckets.clear();
+    this.setupGameOverTargets();
+    this.pushHud(true);
+  }
+
+  private bindPointerFallback(): void {
+    const updatePos = (clientX: number, clientY: number) => {
+      const rect = this.canvas.getBoundingClientRect();
+      this.pointerX = clientX - rect.left;
+      this.pointerY = clientY - rect.top;
+      this.pointerMoved = true;
+    };
+
+    this.canvas.addEventListener('pointerdown', (e) => {
+      this.sound.unlock();
+      if (this.state === 'paused') return;
+      this.pointerDown = true;
+      updatePos(e.clientX, e.clientY);
+      this.blades.clearTrack('mouse');
+      this.blades.pushPoint('mouse', this.pointerX, this.pointerY, performance.now(), this.width);
+
+      if ((this.state === 'menu' || this.state === 'gameover') && !this.pendingAction) {
+        for (const t of this.menuTargets) {
+          if (!t.sliced && Math.hypot(this.pointerX - t.x, this.pointerY - t.y) <= t.radius + 14) {
+            this.triggerMenuTarget(t, -Math.PI / 4);
+            break;
+          }
+        }
+      }
+    });
+
+    window.addEventListener('pointermove', (e) => {
+      if (!this.pointerDown || this.state === 'paused') return;
+      updatePos(e.clientX, e.clientY);
+    });
+
+    const release = () => {
+      this.pointerDown = false;
+      this.pointerMoved = false;
+      this.blades.clearTrack('mouse');
+    };
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+  }
+
+  private tick(nowMs: number): void {
+    const rawDt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000));
+    this.lastFrameMs = nowMs;
+
+    // 暂停状态只绘制当前画面与摄像头实时反馈，不推进游戏逻辑
+    if (this.state === 'paused') {
+      this.hands = this.tracker.detect(nowMs, this.width, this.height);
+      this.renderFrame(nowMs);
+      if (nowMs - this.lastHudPushMs >= 200) {
+        this.pushHud(false);
+        this.lastHudPushMs = nowMs;
+      }
+      return;
+    }
+
+    this.timeSec += rawDt;
+
+    // 1. 体感识别与像素对齐映射
+    this.hands = this.tracker.detect(nowMs, this.width, this.height);
+    const activeSegments: ActiveSliceSegment[] = [];
+
+    for (const hand of this.hands) {
+      if (hand.gesture === 'fist') {
+        this.blades.clearTrack(hand.id);
+        this.handleFistShield(hand.x, hand.y);
+      } else {
+        const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
+        if (seg) {
+          activeSegments.push(seg);
+          if (seg.speed > 1300) {
+            this.sound.playWhoosh(seg.speed / 1200);
+          }
+        }
+      }
+    }
+
+    if (this.pointerDown && this.pointerMoved) {
+      this.pointerMoved = false;
+      const seg = this.blades.pushPoint('mouse', this.pointerX, this.pointerY, nowMs, this.width);
+      if (seg) {
+        activeSegments.push(seg);
+        if (seg.speed > 1250) {
+          this.sound.playWhoosh(seg.speed / 1200);
+        }
+      }
+    }
+
+    this.blades.prune(nowMs);
+
+    if (this.pendingAction) {
+      this.pendingTransitionTimer -= rawDt;
+      if (this.pendingTransitionTimer <= 0) {
+        const fn = this.pendingAction;
+        this.pendingAction = null;
+        fn();
+      }
+    }
+
+    if (activeSegments.length > 0) {
+      if (this.state === 'playing') {
+        this.processPlayingSlices(activeSegments, nowMs);
+      } else if (!this.pendingAction) {
+        this.processMenuSlices(activeSegments);
+      }
+    }
+
+    // 双手交叉十字斩检测
+    if (this.state === 'playing' && nowMs - this.lastCrossSlashMs > 1200) {
+      const crossPt = this.blades.detectDualCrossPoint(nowMs);
+      if (crossPt && this.fruits.length > 0) {
+        const nearby = this.fruits.filter(
+          (f) => f.kind !== 'bomb' && !f.multiSliceActive && Math.hypot(f.x - crossPt.x, f.y - crossPt.y) < 175,
+        );
+        if (nearby.length > 0) {
+          this.triggerCrossSlash(crossPt.x, crossPt.y, nearby, nowMs);
+        }
+      }
+    }
+
+    // Buff 倒计时 & 时间缩放（石榴连切优先极慢动作，其次冰霜慢动作）
+    if (this.frostRemaining > 0) {
+      this.frostRemaining = Math.max(0, this.frostRemaining - rawDt);
+    }
+    if (this.frenzyRemaining > 0) {
+      this.frenzyRemaining = Math.max(0, this.frenzyRemaining - rawDt);
+    }
+
+    const activePomegranate = this.fruits.find((f) => f.multiSliceActive);
+    const physicsScale = activePomegranate ? 0.16 : this.frostRemaining > 0 ? 0.46 : 1.0;
+    const physDt = rawDt * physicsScale;
+
+    if (this.state === 'playing') {
+      const modeMeta = MODE_META[this.mode];
+      if (!modeMeta.hasLives) {
+        this.timeLeft = Math.max(0, this.timeLeft - rawDt);
+        if (this.timeLeft <= 0) {
+          this.endGame();
+        }
+      }
+
+      if (this.state === 'playing') {
+        const newEntities = this.spawner.update(
+          physDt,
+          this.width,
+          this.height,
+          this.mode,
+          this.frenzyRemaining > 0,
+          Boolean(activePomegranate),
+          nowMs,
+        );
+        if (newEntities.length > 0) {
+          this.fruits.push(...newEntities);
+        }
+      }
+    } else {
+      for (let i = 0; i < this.menuTargets.length; i++) {
+        const t = this.menuTargets[i];
+        t.rotation += rawDt * (i % 2 === 0 ? 0.85 : -0.95);
+        t.y = t.baseY + Math.sin(this.timeSec * 2.4 + i * 1.7) * 9;
+      }
+    }
+
+    this.flushCombos(nowMs);
+    this.comboHeat = Math.max(0, this.comboHeat - rawDt * 1.4);
+    this.updatePhysics(physDt, rawDt);
+    this.renderFrame(nowMs);
+
+    if (nowMs - this.lastHudPushMs >= 80) {
+      this.pushHud(false);
+      this.lastHudPushMs = nowMs;
+    }
+  }
+
+  private renderFrame(nowMs: number): void {
+    const shakeX = this.shakeMag > 0.2 ? (Math.random() - 0.5) * this.shakeMag * 2 : 0;
+    const shakeY = this.shakeMag > 0.2 ? (Math.random() - 0.5) * this.shakeMag * 2 : 0;
+
+    this.renderer.render(this.ctx, {
+      width: this.width,
+      height: this.height,
+      timeSec: this.timeSec,
+      nowMs,
+      bgMode: this.settings.bgMode,
+      bladeSkin: this.settings.bladeSkin,
+      showSkeleton: this.settings.showSkeleton,
+      video: this.tracker.getVideo(),
+      videoReady: this.tracker.isVideoReady(),
+      gameState: this.state,
+      gameMode: this.mode,
+      runSummary: this.runSummary,
+      frostRemaining: this.frostRemaining,
+      frenzyRemaining: this.frenzyRemaining,
+      flashAlpha: this.flashAlpha,
+      flashColor: this.flashColor,
+      shakeX,
+      shakeY,
+      fruits: this.fruits,
+      halves: this.halves,
+      particles: this.particles,
+      stains: this.stains,
+      texts: this.texts,
+      shockwaves: this.shockwaves,
+      menuTargets: this.menuTargets,
+      bladeTracks: this.blades.getTracks(),
+      hands: this.hands,
+      comboHeat: this.comboHeat,
+    });
+  }
+
+  private processMenuSlices(segments: ActiveSliceSegment[]): void {
+    for (const seg of segments) {
+      for (const target of this.menuTargets) {
+        if (target.sliced) continue;
+        if (segmentCircleIntersect(seg.x1, seg.y1, seg.x2, seg.y2, target.x, target.y, target.radius + 8)) {
+          this.triggerMenuTarget(target, seg.angle);
+          return;
+        }
+      }
+    }
+  }
+
+  private triggerMenuTarget(target: MenuTarget, sliceAngle: number): void {
+    target.sliced = true;
+    this.sound.unlock();
+    this.sound.playSlice(2);
+    this.spawnSlicedFruitFx(target.kind, target.x, target.y, target.radius, target.rotation, sliceAngle, 0, -100);
+    this.shakeMag = Math.max(this.shakeMag, 6);
+
+    this.pendingTransitionTimer = 0.42;
+    this.pendingAction = () => {
+      if (target.id === 'start_classic') {
+        this.startGame('classic');
+      } else if (target.id === 'start_arcade') {
+        this.startGame('arcade');
+      } else if (target.id === 'start_zen') {
+        this.startGame('zen');
+      } else if (target.id === 'restart') {
+        this.startGame(this.mode);
+      } else if (target.id === 'back_menu') {
+        this.returnToMenu();
+      }
+    };
+  }
+
+  private processPlayingSlices(segments: ActiveSliceSegment[], nowMs: number): void {
+    const slicedIds = new Set<number>();
+
+    for (const seg of segments) {
+      for (const fruit of this.fruits) {
+        if (slicedIds.has(fruit.id) || fruit.deflected) continue;
+        const hitRadius = fruit.kind === 'bomb' ? fruit.radius * 0.88 : fruit.radius * 1.1;
+        if (!segmentCircleIntersect(seg.x1, seg.y1, seg.x2, seg.y2, fruit.x, fruit.y, hitRadius)) {
+          continue;
+        }
+
+        if (fruit.kind === 'bomb') {
+          slicedIds.add(fruit.id);
+          this.handleBombHit(fruit);
+          if (this.state !== 'playing') return;
+        } else if (fruit.kind === 'pomegranate') {
+          this.handlePomegranateSlash(fruit, seg, nowMs);
+        } else {
+          slicedIds.add(fruit.id);
+          this.handleFruitSliced(fruit, seg, nowMs);
+        }
+      }
+    }
+
+    if (slicedIds.size > 0) {
+      this.fruits = this.fruits.filter((f) => !slicedIds.has(f.id));
+    }
+  }
+
+  private handlePomegranateSlash(fruit: FruitEntity, seg: ActiveSliceSegment, nowMs: number): void {
+    if (fruit.lastMultiHitMs && nowMs - fruit.lastMultiHitMs < 65) {
+      return;
+    }
+    fruit.lastMultiHitMs = nowMs;
+
+    if (!fruit.multiSliceActive) {
+      fruit.multiSliceActive = true;
+      fruit.multiSliceRemaining = POMEGRANATE_RUSH_SEC;
+      fruit.multiSliceHits = 1;
+      fruit.vx *= 0.12;
+      fruit.vy *= 0.12;
+      this.spawnText(fruit.x, fruit.y - 54, '💥 狂暴石榴!', '疯狂连续挥砍!', '#ff4d6d', 1.2);
+    } else {
+      fruit.multiSliceHits = (fruit.multiSliceHits ?? 0) + 1;
+    }
+
+    const hits = fruit.multiSliceHits;
+    this.maxPomegranateHits = Math.max(this.maxPomegranateHits, hits);
+    this.score += 2;
+    this.sound.playPomegranateHit(hits);
+    this.shakeMag = Math.max(this.shakeMag, 6 + Math.min(8, hits * 0.5));
+    this.spawnSparks(fruit.x, fruit.y, hits % 2 === 0 ? '#ffd60a' : '#ff4d6d', 10);
+
+    // 每次挥砍留下红宝石刀痕微震
+    fruit.x += Math.cos(seg.angle) * 4;
+    fruit.y += Math.sin(seg.angle) * 4;
+    this.pushHud(true);
+  }
+
+  private detonatePomegranate(fruit: FruitEntity): void {
+    const hits = fruit.multiSliceHits ?? 1;
+    const bonus = hits;
+    this.score += bonus;
+    this.slicedCount++;
+    this.sound.playPomegranateBurst();
+    this.flashColor = '#ffccd5';
+    this.flashAlpha = 0.52;
+    this.shakeMag = 18;
+    this.spawnShockwave(fruit.x, fruit.y, 340, '#ff4d6d', 8);
+    this.spawnSparks(fruit.x, fruit.y, '#ffd60a', 34);
+    this.spawnSlicedFruitFx('pomegranate', fruit.x, fruit.y, fruit.radius, fruit.rotation, Math.PI / 6, 0, -140);
+    this.spawnText(
+      fruit.x,
+      fruit.y - 24,
+      `💥 ${hits} 连斩爆裂!`,
+      `额外暴击 +${bonus} 分`,
+      '#ffe28a',
+      1.35,
+    );
+    this.pushHud(true);
+  }
+
+  private handleFruitSliced(fruit: FruitEntity, seg: ActiveSliceSegment, nowMs: number): void {
+    const spec = FRUIT_SPECS[fruit.kind];
+    const mult = this.frenzyRemaining > 0 ? 2 : 1;
+    const gained = spec.points * mult;
+
+    this.score += gained;
+    this.slicedCount++;
+
+    this.spawnSlicedFruitFx(fruit.kind, fruit.x, fruit.y, fruit.radius, fruit.rotation, seg.angle, fruit.vx, fruit.vy);
+
+    let bucket = this.comboBuckets.get(seg.trackId);
+    if (!bucket || nowMs - bucket.lastHitMs > 200) {
+      bucket = { count: 0, lastHitMs: nowMs, x: fruit.x, y: fruit.y };
+      this.comboBuckets.set(seg.trackId, bucket);
+    }
+    bucket.count++;
+    bucket.lastHitMs = nowMs;
+    bucket.x = fruit.x;
+    bucket.y = fruit.y;
+    this.comboHeat = Math.min(5, this.comboHeat + 0.9);
+    this.sound.playSlice(bucket.count);
+
+    if (fruit.kind === 'frost_banana') {
+      this.frostRemaining = 5.5;
+      this.sound.playFrost();
+      this.spawnShockwave(fruit.x, fruit.y, 260, '#72efdd', 5);
+      this.spawnText(fruit.x, fruit.y - 20, '❄️ 冰霜子弹时间!', '水果减速 5.5 秒', '#a8f9ff', 1.15);
+    } else if (fruit.kind === 'golden_star') {
+      this.frenzyRemaining = 5.5;
+      this.sound.playFrenzy();
+      this.spawnShockwave(fruit.x, fruit.y, 290, '#ffd60a', 6);
+      this.spawnText(fruit.x, fruit.y - 20, '⭐ 狂热双倍喷泉!', '零炸弹 · 双倍得分', '#ffe28a', 1.2);
+    } else if (mult > 1) {
+      this.spawnText(fruit.x, fruit.y - 16, `+${gained}`, undefined, '#ffe28a', 0.8);
+    }
+
+    if (seg.trackId === 'hand-0' || seg.trackId === 'hand-1') {
+      this.lastHandSliceTime.set(seg.trackId, nowMs);
+      const otherId = seg.trackId === 'hand-0' ? 'hand-1' : 'hand-0';
+      const otherTime = this.lastHandSliceTime.get(otherId) ?? 0;
+      if (nowMs - otherTime <= 220 && nowMs - this.lastCrossSlashMs > 1200) {
+        this.lastCrossSlashMs = nowMs;
+        this.crossSlashCount++;
+        this.score += 5;
+        this.sound.playCrossSlash();
+        this.spawnShockwave(fruit.x, fruit.y, 220, '#ffd60a', 5);
+        this.spawnText(fruit.x, fruit.y - 45, '⚔️ 双刀合斩 +5!', '双手齐鸣暴击', '#ffd60a', 1.25);
+        this.shakeMag = Math.max(this.shakeMag, 8);
+      }
+    }
+
+    this.pushHud(true);
+  }
+
+  private triggerCrossSlash(cx: number, cy: number, targets: FruitEntity[], nowMs: number): void {
+    this.lastCrossSlashMs = nowMs;
+    this.crossSlashCount++;
+    this.sound.playCrossSlash();
+    this.spawnShockwave(cx, cy, 280, '#ffd60a', 7);
+    this.flashColor = '#fff3b0';
+    this.flashAlpha = 0.28;
+    this.shakeMag = Math.max(this.shakeMag, 11);
+
+    const cutIds = new Set<number>();
+    for (const f of targets) {
+      cutIds.add(f.id);
+      this.score += FRUIT_SPECS[f.kind].points * (this.frenzyRemaining > 0 ? 2 : 1);
+      this.slicedCount++;
+      this.spawnSlicedFruitFx(f.kind, f.x, f.y, f.radius, f.rotation, Math.PI / 4, f.vx, f.vy);
+    }
+    this.fruits = this.fruits.filter((f) => !cutIds.has(f.id));
+
+    this.score += 5;
+    this.spawnText(cx, cy - 28, '⚔️ 十字合斩 +5!', `剑气斩裂 ${targets.length} 个水果`, '#ffe28a', 1.3);
+    this.pushHud(true);
+  }
+
+  private handleFistShield(hx: number, hy: number): void {
+    if (this.state !== 'playing') return;
+    const shieldR = Math.max(50, Math.min(78, Math.min(this.width, this.height) * 0.095));
+
+    for (const f of this.fruits) {
+      if (f.kind !== 'bomb' || f.deflected) continue;
+      const dx = f.x - hx;
+      const dy = f.y - hy;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= f.radius + shieldR) {
+        f.deflected = true;
+        const nx = dist > 1 ? dx / dist : 0;
+        const ny = dist > 1 ? dy / dist : -1;
+        f.vx = nx * 980 + (Math.random() - 0.5) * 200;
+        f.vy = ny * 980 - 320;
+        f.angularVelocity = 16;
+
+        this.deflectedCount++;
+        this.score += 2;
+
+        this.sound.playParry();
+        this.shakeMag = Math.max(this.shakeMag, 9);
+        this.spawnShockwave(f.x, f.y, 175, '#ffd166', 5);
+        this.spawnSparks(f.x, f.y, '#ffd166', 18);
+        this.spawnText(f.x, f.y - 26, '✊ 弹飞炸弹 +2!', '完美道场格挡', '#ffe28a', 1.15);
+        this.pushHud(true);
+      }
+    }
+  }
+
+  private handleBombHit(bomb: FruitEntity): void {
+    this.sound.playExplosion();
+    this.flashColor = '#ffffff';
+    this.flashAlpha = 0.85;
+    this.shakeMag = 24;
+    this.spawnShockwave(bomb.x, bomb.y, 340, '#ff4d4f', 9);
+    this.spawnSparks(bomb.x, bomb.y, '#ff6b35', 38);
+
+    if (this.mode === 'classic') {
+      this.spawnText(bomb.x, bomb.y, '💥 切到炸弹!', '提示：握拳可弹飞炸弹', '#ff6b6b', 1.3);
+      this.endGame();
+    } else {
+      this.score = Math.max(0, this.score - 5);
+      this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', '握拳可弹飞炸弹！', '#ff6b6b', 1.2);
+      this.pushHud(true);
+    }
+  }
+
+  private flushCombos(nowMs: number): void {
+    for (const [id, b] of this.comboBuckets.entries()) {
+      if (nowMs - b.lastHitMs > 205) {
+        if (b.count >= 3) {
+          const bonus = b.count;
+          this.score += bonus;
+          this.maxCombo = Math.max(this.maxCombo, b.count);
+          this.sound.playCombo(b.count);
+          this.spawnShockwave(b.x, b.y, 150 + b.count * 18, '#ffd166', 4);
+          this.spawnText(
+            Math.max(120, Math.min(this.width - 120, b.x)),
+            Math.max(110, b.y - 28),
+            `🔥 ${b.count} 连击! +${bonus}`,
+            '行云流水!',
+            '#ffd166',
+            1.15 + Math.min(0.35, b.count * 0.05),
+          );
+          this.pushHud(true);
+        }
+        this.comboBuckets.delete(id);
+      }
+    }
+  }
+
+  private spawnSlicedFruitFx(
+    kind: FruitKind,
+    x: number,
+    y: number,
+    radius: number,
+    rotation: number,
+    sliceAngle: number,
+    vx: number,
+    vy: number,
+  ): void {
+    const spec = FRUIT_SPECS[kind];
+    const normalX = -Math.sin(sliceAngle);
+    const normalY = Math.cos(sliceAngle);
+    const splitSpeed = 145;
+
+    for (const side of [1, -1] as const) {
+      this.halves.push({
+        kind,
+        x: x + normalX * side * 6,
+        y: y + normalY * side * 6,
+        vx: vx * 0.55 + normalX * side * splitSpeed,
+        vy: Math.min(vy * 0.55, -80) + normalY * side * splitSpeed - 40,
+        radius,
+        rotation,
+        angularVelocity: side * (2.8 + Math.random() * 2.5),
+        sliceAngle: sliceAngle - rotation,
+        side,
+        alpha: 1,
+      });
+    }
+
+    const splats = Array.from({ length: 6 }, () => {
+      const a = Math.random() * Math.PI * 2;
+      const d = radius * (0.45 + Math.random() * 0.9);
+      return { dx: Math.cos(a) * d, dy: Math.sin(a) * d, r: 4 + Math.random() * 11 };
+    });
+    this.stains.push({
+      x,
+      y,
+      radius: radius * 0.45,
+      color: spec.juiceColor,
+      alpha: 0.42,
+      seed: Math.random(),
+      splats,
+    });
+    if (this.stains.length > 14) {
+      this.stains.shift();
+    }
+
+    for (let i = 0; i < 20; i++) {
+      const a = sliceAngle + (Math.random() - 0.5) * Math.PI * 1.6;
+      const spd = 140 + Math.random() * 420;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd - 80,
+        radius: 3 + Math.random() * 5.5,
+        color: i % 4 === 0 ? spec.fleshColor : spec.juiceColor,
+        alpha: 0.95,
+        decay: 1.15 + Math.random() * 0.65,
+        gravity: 680,
+      });
+    }
+  }
+
+  private spawnSparks(x: number, y: number, color: string, count: number): void {
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const spd = 180 + Math.random() * 520;
+      this.particles.push({
+        x,
+        y,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        radius: 2.5 + Math.random() * 4,
+        color: i % 3 === 0 ? '#ffffff' : color,
+        alpha: 1,
+        decay: 1.6 + Math.random() * 0.8,
+        gravity: 300,
+        spark: true,
+      });
+    }
+  }
+
+  private spawnShockwave(x: number, y: number, maxRadius: number, color: string, lineWidth: number): void {
+    this.shockwaves.push({
+      x,
+      y,
+      radius: 14,
+      maxRadius,
+      color,
+      alpha: 0.95,
+      lineWidth,
+    });
+  }
+
+  private spawnText(
+    x: number,
+    y: number,
+    text: string,
+    subtext: string | undefined,
+    color: string,
+    scale = 1,
+  ): void {
+    this.texts.push({
+      x: Math.max(110, Math.min(this.width - 110, x)),
+      y: Math.max(95, Math.min(this.height - 95, y)),
+      vy: -65,
+      text,
+      subtext,
+      color,
+      scale,
+      alpha: 1,
+      life: 0,
+      maxLife: 1.15,
+    });
+  }
+
+  private updatePhysics(physDt: number, rawDt: number): void {
+    const g = this.spawner.getGravity(this.height);
+
+    const remainingFruits: FruitEntity[] = [];
+    for (const f of this.fruits) {
+      if (f.multiSliceActive) {
+        f.multiSliceRemaining = (f.multiSliceRemaining ?? 0) - rawDt;
+        f.x += (this.width * 0.5 - f.x) * Math.min(1, rawDt * 2.2);
+        f.y += (this.height * 0.44 - f.y) * Math.min(1, rawDt * 2.2);
+        f.rotation += rawDt * 6;
+        if (f.multiSliceRemaining <= 0) {
+          this.detonatePomegranate(f);
+          continue;
+        }
+        remainingFruits.push(f);
+        continue;
+      }
+
+      f.x += f.vx * physDt;
+      f.y += f.vy * physDt;
+      f.vy += g * physDt;
+      f.rotation += f.angularVelocity * physDt;
+
+      if (f.y < this.height - f.radius * 0.4) {
+        f.hasEnteredScreen = true;
+      }
+
+      if (f.y > this.height + f.radius + 90 && f.vy > 0) {
+        const isNormalFruit = f.kind !== 'bomb' && !FRUIT_SPECS[f.kind].isSpecial;
+        if (
+          this.state === 'playing' &&
+          this.mode === 'classic' &&
+          isNormalFruit &&
+          f.hasEnteredScreen &&
+          this.frenzyRemaining <= 0
+        ) {
+          this.lives--;
+          this.sound.playMiss();
+          this.shakeMag = Math.max(this.shakeMag, 8);
+          this.spawnText(
+            Math.max(80, Math.min(this.width - 80, f.x)),
+            this.height - 70,
+            '✕ 漏切 -1 命',
+            undefined,
+            '#ff595e',
+            0.95,
+          );
+          this.pushHud(true);
+          if (this.lives <= 0) {
+            this.endGame();
+            return;
+          }
+        }
+        continue;
+      }
+
+      if (f.deflected && (f.x < -150 || f.x > this.width + 150 || f.y < -150)) {
+        continue;
+      }
+
+      remainingFruits.push(f);
+    }
+    this.fruits = remainingFruits;
+
+    this.halves = this.halves.filter((h) => {
+      h.x += h.vx * physDt;
+      h.y += h.vy * physDt;
+      h.vy += g * 1.05 * physDt;
+      h.rotation += h.angularVelocity * physDt;
+      h.alpha -= rawDt * 0.42;
+      return h.alpha > 0.02 && h.y < this.height + h.radius + 120;
+    });
+
+    this.particles = this.particles.filter((p) => {
+      p.x += p.vx * rawDt;
+      p.y += p.vy * rawDt;
+      p.vy += p.gravity * rawDt;
+      p.alpha -= p.decay * rawDt;
+      return p.alpha > 0.02;
+    });
+
+    this.stains = this.stains.filter((s) => {
+      s.alpha -= rawDt * 0.06;
+      return s.alpha > 0.01;
+    });
+
+    this.shockwaves = this.shockwaves.filter((sw) => {
+      sw.radius += (sw.maxRadius - sw.radius) * Math.min(1, rawDt * 9);
+      sw.alpha -= rawDt * 2.2;
+      return sw.alpha > 0.02;
+    });
+
+    this.texts = this.texts.filter((t) => {
+      t.life += rawDt;
+      t.y += t.vy * rawDt;
+      t.vy *= Math.pow(0.2, rawDt);
+      t.alpha = Math.max(0, 1 - Math.pow(t.life / t.maxLife, 2));
+      return t.life < t.maxLife;
+    });
+
+    this.flashAlpha = Math.max(0, this.flashAlpha - rawDt * 2.4);
+    this.shakeMag *= Math.pow(0.008, rawDt);
+    if (this.shakeMag < 0.2) this.shakeMag = 0;
+  }
+
+  private pushHud(force: boolean): void {
+    if (!this.callbacks.onHudUpdate) return;
+    if (!force && this.state === 'menu' && !this.settings.showDiagnostics) return;
+
+    const activePom = this.fruits.find((f) => f.multiSliceActive);
+    this.callbacks.onHudUpdate({
+      state: this.state,
+      mode: this.mode,
+      score: this.score,
+      bestScore: Math.max(this.score, this.profile.bestScores[this.mode] ?? 0),
+      lives: this.lives,
+      maxLives: CLASSIC_MAX_LIVES,
+      timeLeft: this.timeLeft,
+      frostRemaining: this.frostRemaining,
+      frenzyRemaining: this.frenzyRemaining,
+      pomegranateHits: activePom?.multiSliceHits ?? 0,
+      maxCombo: this.maxCombo,
+      slicedCount: this.slicedCount,
+      deflectedCount: this.deflectedCount,
+      diagnostics: this.tracker.getDiagnostics(),
+    });
+  }
+}

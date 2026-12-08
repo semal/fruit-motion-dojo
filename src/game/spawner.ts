@@ -1,0 +1,167 @@
+import { MODE_META } from '../config/gameConfig';
+import { FRUIT_SPECS, NORMAL_FRUITS } from './fruits';
+import { FruitEntity, FruitKind, GameMode } from './types';
+
+export class WaveSpawner {
+  private nextId = 1;
+  private waveCooldown = 0.8;
+  private frenzyTick = 0;
+  private elapsedSec = 0;
+  private specialCooldown = 8;
+
+  public reset(): void {
+    this.waveCooldown = 0.7;
+    this.frenzyTick = 0;
+    this.elapsedSec = 0;
+    this.specialCooldown = 7.5;
+  }
+
+  public getGravity(height: number): number {
+    return Math.max(760, height * 1.15);
+  }
+
+  public update(
+    dt: number,
+    width: number,
+    height: number,
+    mode: GameMode,
+    isFrenzy: boolean,
+    hasActivePomegranate: boolean,
+    nowMs: number,
+  ): FruitEntity[] {
+    this.elapsedSec += dt;
+    this.specialCooldown -= dt;
+    const spawned: FruitEntity[] = [];
+
+    if (hasActivePomegranate) {
+      return spawned;
+    }
+
+    if (isFrenzy) {
+      this.frenzyTick -= dt;
+      if (this.frenzyTick <= 0) {
+        this.frenzyTick = 0.22;
+        const fromLeft = Math.random() < 0.5;
+        spawned.push(this.createSideFountainFruit(width, height, fromLeft, nowMs));
+      }
+      return spawned;
+    }
+
+    this.waveCooldown -= dt;
+    if (this.waveCooldown > 0) {
+      return spawned;
+    }
+
+    const modeMeta = MODE_META[mode];
+    const difficulty = Math.min(1, this.elapsedSec / 75);
+    const minCount = 1 + Math.floor(difficulty * 2);
+    const maxCount = Math.min(6, 2 + Math.floor(difficulty * 4.5));
+    const count = minCount + Math.floor(Math.random() * (maxCount - minCount + 1));
+
+    const bombChance = !modeMeta.hasBombs
+      ? 0
+      : mode === 'classic'
+        ? 0.14 + difficulty * 0.14
+        : 0.11 + difficulty * 0.1;
+    let bombsInWave = 0;
+    const maxBombs = difficulty > 0.5 ? 2 : 1;
+
+    for (let i = 0; i < count; i++) {
+      let kind: FruitKind;
+      if (
+        modeMeta.hasBombs &&
+        bombsInWave < maxBombs &&
+        this.elapsedSec > 3.5 &&
+        Math.random() < bombChance
+      ) {
+        kind = 'bomb';
+        bombsInWave++;
+      } else if (this.specialCooldown <= 0 && Math.random() < 0.4) {
+        const roll = Math.random();
+        if (roll < 0.36) kind = 'frost_banana';
+        else if (roll < 0.7) kind = 'golden_star';
+        else kind = 'pomegranate';
+        this.specialCooldown = 13 + Math.random() * 8;
+      } else {
+        kind = NORMAL_FRUITS[Math.floor(Math.random() * NORMAL_FRUITS.length)];
+      }
+
+      spawned.push(this.createBottomLaunchEntity(kind, width, height, i, count, nowMs));
+    }
+
+    const baseInterval = mode === 'classic' ? 1.92 : 1.5;
+    this.waveCooldown = Math.max(0.85, baseInterval - difficulty * 0.7) + Math.random() * 0.42;
+    return spawned;
+  }
+
+  private createBottomLaunchEntity(
+    kind: FruitKind,
+    width: number,
+    height: number,
+    index: number,
+    total: number,
+    nowMs: number,
+  ): FruitEntity {
+    const spec = FRUIT_SPECS[kind];
+    const gravity = this.getGravity(height);
+    const margin = Math.max(85, width * 0.13);
+    const span = Math.max(120, width - margin * 2);
+
+    const slotFrac = total > 1 ? (index + 0.5) / total : Math.random();
+    const jitter = (Math.random() - 0.5) * (span / Math.max(2, total)) * 0.72;
+    const x = Math.max(margin, Math.min(width - margin, margin + slotFrac * span + jitter));
+    const y = height + spec.radius + 10 + Math.random() * 50;
+
+    const apexY = height * (0.14 + Math.random() * 0.25);
+    const riseDist = Math.max(220, y - apexY);
+    const vy = -Math.sqrt(2 * gravity * riseDist);
+
+    const centerBias = (width * 0.5 - x) * (0.28 + Math.random() * 0.25);
+    const vx = centerBias + (Math.random() - 0.5) * Math.min(180, width * 0.16);
+
+    return {
+      id: this.nextId++,
+      kind,
+      x,
+      y,
+      vx,
+      vy,
+      radius: spec.radius * Math.min(1.12, Math.max(0.82, Math.min(width, height) / 760)),
+      rotation: Math.random() * Math.PI * 2,
+      angularVelocity: (Math.random() < 0.5 ? -1 : 1) * (1.5 + Math.random() * 2.6),
+      hasEnteredScreen: false,
+      spawnTime: nowMs,
+    };
+  }
+
+  private createSideFountainFruit(
+    width: number,
+    height: number,
+    fromLeft: boolean,
+    nowMs: number,
+  ): FruitEntity {
+    const kind = NORMAL_FRUITS[Math.floor(Math.random() * NORMAL_FRUITS.length)];
+    const spec = FRUIT_SPECS[kind];
+    const gravity = this.getGravity(height);
+    const x = fromLeft ? -spec.radius * 0.5 : width + spec.radius * 0.5;
+    const y = height * (0.58 + Math.random() * 0.25);
+
+    const apexY = height * (0.16 + Math.random() * 0.22);
+    const vy = -Math.sqrt(2 * gravity * Math.max(180, y - apexY));
+    const vx = (fromLeft ? 1 : -1) * (width * (0.34 + Math.random() * 0.22));
+
+    return {
+      id: this.nextId++,
+      kind,
+      x,
+      y,
+      vx,
+      vy,
+      radius: spec.radius * Math.min(1.12, Math.max(0.82, Math.min(width, height) / 760)),
+      rotation: Math.random() * Math.PI * 2,
+      angularVelocity: (fromLeft ? 1 : -1) * (2.5 + Math.random() * 2.5),
+      hasEnteredScreen: false,
+      spawnTime: nowMs,
+    };
+  }
+}

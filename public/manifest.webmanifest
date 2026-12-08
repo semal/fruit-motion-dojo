@@ -1,0 +1,10 @@
+{
+  "name": "体感切水果 · 经典木板道场",
+  "short_name": "体感切水果",
+  "description": "基于浏览器本地 MediaPipe 视觉识别的零外设体感切水果游戏",
+  "start_url": "./",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#24140b",
+  "theme_color": "#3c2112"
+}
