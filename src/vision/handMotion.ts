@@ -38,13 +38,14 @@ export interface MotionStepOutput {
 }
 
 /**
- * 纯函数友好、与 DOM 解耦的双手槽位追踪与 95ms 运动模糊预测补帧管线。
+ * 纯函数友好、与 DOM 解耦的双手/四手槽位追踪与 95ms 运动模糊预测补帧管线。
  * 同时服务于 Web Worker 离屏推理与主线程回退模式，并可直接做确定性边界单测。
  */
 export class HandMotionTracker {
   private mappingMode: MappingMode = 'exact';
   private sensitivity: SensitivityLevel = 'medium';
   private includeSkeleton = false;
+  private maxHands = 2;
   private slots: HandSlot[];
   private lastOutput: TrackedHand[] = [];
   private distanceStatus: VisionDiagnostics['distanceStatus'] = 'none';
@@ -52,7 +53,16 @@ export class HandMotionTracker {
   constructor(sensitivity: SensitivityLevel = 'medium', mappingMode: MappingMode = 'exact') {
     this.sensitivity = sensitivity;
     this.mappingMode = mappingMode;
-    this.slots = [this.createSlot('hand-0', 0.3), this.createSlot('hand-1', 0.7)];
+    this.slots = this.buildSlots(2);
+  }
+
+  private buildSlots(count: number): HandSlot[] {
+    const initXs = [0.22, 0.78, 0.35, 0.65];
+    const slots: HandSlot[] = [];
+    for (let i = 0; i < count; i++) {
+      slots.push(this.createSlot(`hand-${i}`, initXs[i] ?? 0.5));
+    }
+    return slots;
   }
 
   private createSlot(id: string, initX: number): HandSlot {
@@ -72,6 +82,28 @@ export class HandMotionTracker {
       confidence: 0,
       palmScale: 0.14,
     };
+  }
+
+  public getMaxHands(): number {
+    return this.maxHands;
+  }
+
+  /**
+   * 动态切换追踪槽位数（单人 2 / 双人 4）。保留已有槽位的滤波器状态，避免切换瞬间刀光断裂。
+   */
+  public setMaxHands(count: 2 | 4): void {
+    if (count === this.maxHands) return;
+    this.maxHands = count;
+    if (count > this.slots.length) {
+      const next = this.buildSlots(count);
+      for (let i = 0; i < this.slots.length; i++) {
+        next[i] = this.slots[i];
+      }
+      this.slots = next;
+    } else {
+      this.slots = this.slots.slice(0, count);
+    }
+    this.lastOutput = this.lastOutput.filter((h) => this.slots.some((s) => s.id === h.id));
   }
 
   public setMappingMode(mode: MappingMode): void {
@@ -128,7 +160,7 @@ export class HandMotionTracker {
     const nowSec = nowMs / 1000;
 
     if (detections.length > 0) {
-      const candidates = detections.slice(0, 2).map((det) => {
+      const candidates = detections.slice(0, this.maxHands).map((det) => {
         const lms = det.landmarks;
         const mirroredPalmX = 1 - (lms[0].x + lms[9].x) * 0.5;
         const palmY = (lms[0].y + lms[9].y) * 0.5;
@@ -300,10 +332,15 @@ export class HandMotionTracker {
     return 'ok';
   }
 
+  /**
+   * 多手槽位分配：单候选走最近活跃槽；多候选做穷举最小代价匹配（N<=4，最多 24 种）。
+   */
   private assignSlots<T extends { mirroredPalmX: number; palmY: number }>(
     candidates: T[],
     nowMs: number,
   ): Array<{ slot: HandSlot; candidate: T }> {
+    if (candidates.length === 0) return [];
+
     if (candidates.length === 1) {
       const c = candidates[0];
       const activeSlots = this.slots.filter((s) => s.lastDetectedMs > 0 && nowMs - s.lastDetectedMs < 450);
@@ -322,24 +359,34 @@ export class HandMotionTracker {
       return [{ slot: this.slots[0], candidate: c }];
     }
 
-    const [c0, c1] = candidates;
-    const [s0, s1] = this.slots;
-    const dDirect =
-      Math.hypot(s0.lastRawPalmX - c0.mirroredPalmX, s0.lastRawPalmY - c0.palmY) +
-      Math.hypot(s1.lastRawPalmX - c1.mirroredPalmX, s1.lastRawPalmY - c1.palmY);
-    const dSwap =
-      Math.hypot(s0.lastRawPalmX - c1.mirroredPalmX, s0.lastRawPalmY - c1.palmY) +
-      Math.hypot(s1.lastRawPalmX - c0.mirroredPalmX, s1.lastRawPalmY - c0.palmY);
+    const n = Math.min(candidates.length, this.slots.length);
+    const slotPool = this.slots.slice(0, Math.max(n, Math.min(this.slots.length, this.maxHands)));
+    const usedCandidates = candidates.slice(0, n);
 
-    if (dDirect <= dSwap) {
-      return [
-        { slot: s0, candidate: c0 },
-        { slot: s1, candidate: c1 },
-      ];
-    }
-    return [
-      { slot: s0, candidate: c1 },
-      { slot: s1, candidate: c0 },
-    ];
+    let bestCost = Infinity;
+    let bestPairing: Array<{ slot: HandSlot; candidate: T }> = [];
+
+    const permute = (depth: number, usedSlots: boolean[], acc: Array<{ slot: HandSlot; candidate: T }>, cost: number) => {
+      if (cost >= bestCost) return;
+      if (depth === usedCandidates.length) {
+        bestCost = cost;
+        bestPairing = acc.slice();
+        return;
+      }
+      const candidate = usedCandidates[depth];
+      for (let i = 0; i < slotPool.length; i++) {
+        if (usedSlots[i]) continue;
+        const slot = slotPool[i];
+        const d = Math.hypot(slot.lastRawPalmX - candidate.mirroredPalmX, slot.lastRawPalmY - candidate.palmY);
+        usedSlots[i] = true;
+        acc.push({ slot, candidate });
+        permute(depth + 1, usedSlots, acc, cost + d);
+        acc.pop();
+        usedSlots[i] = false;
+      }
+    };
+
+    permute(0, new Array(slotPool.length).fill(false), [], 0);
+    return bestPairing;
   }
 }

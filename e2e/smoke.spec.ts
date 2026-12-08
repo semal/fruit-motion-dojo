@@ -2,7 +2,7 @@ import { test, expect } from './support/fixtures';
 import { getSnapshot, gotoGame } from './support/game';
 
 test.describe('P0 · 启动与主菜单', () => {
-  test('页面加载完成，进入主菜单且三模式入口齐全', async ({ page }) => {
+  test('页面加载完成，进入主菜单且单人/双人模式入口齐全', async ({ page }) => {
     await gotoGame(page);
 
     await expect(page).toHaveTitle(/体感切水果/);
@@ -17,6 +17,8 @@ test.describe('P0 · 启动与主菜单', () => {
       'start_classic',
       'start_arcade',
       'start_zen',
+      'start_duel_pk',
+      'start_coop_guard',
     ]);
     for (const target of snap.menuTargets) {
       expect(target.x).toBeGreaterThan(0);

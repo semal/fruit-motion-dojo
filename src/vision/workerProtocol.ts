@@ -15,6 +15,10 @@ export type WorkerRequest =
       minConfidence: number;
     }
   | {
+      type: 'setNumHands';
+      numHands: number;
+    }
+  | {
       type: 'frame';
       frameId: number;
       timestampMs: number;

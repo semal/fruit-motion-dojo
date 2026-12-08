@@ -1,6 +1,7 @@
 import { BLADE_SKINS, MODE_META } from '../config/gameConfig';
 import { computeVideoCoverRect } from '../vision/projection';
 import { BladeTrackState } from './blade';
+import { sideLabel } from './dualPlay';
 import { drawFruitArt, drawSlicedFruitHalf } from './fruits';
 import {
   BgMode,
@@ -13,11 +14,21 @@ import {
   JuiceParticle,
   JuiceStain,
   MenuTarget,
+  PlayerSide,
   RunSummary,
   Shockwave,
   SlicedHalf,
   TrackedHand,
 } from './types';
+
+export interface DualHudRenderState {
+  p1Score: number;
+  p2Score: number;
+  p1Combo: number;
+  p2Combo: number;
+  showDivider: boolean;
+  unionCritCount: number;
+}
 
 // MediaPipe 21 关键点骨骼连线定义
 const HAND_CONNECTIONS: Array<[number, number]> = [
@@ -59,6 +70,8 @@ export interface RenderContextData {
   hands: TrackedHand[];
   comboHeat: number;
   calibration: CalibrationSnapshot;
+  dualHud?: DualHudRenderState | null;
+  handSideByTrack?: Map<string, PlayerSide>;
 }
 
 export class GameRenderer {
@@ -148,6 +161,10 @@ export class GameRenderer {
     this.drawBackground(ctx, data);
     this.drawJuiceStains(ctx, data.stains);
 
+    if (data.dualHud?.showDivider && (data.gameState === 'playing' || data.gameState === 'paused')) {
+      this.drawDojoDivider(ctx, data);
+    }
+
     if (data.showSkeleton) {
       this.drawHandSkeletons(ctx, data.hands);
     }
@@ -202,6 +219,9 @@ export class GameRenderer {
     this.drawParticles(ctx, data.particles);
     this.drawBlades(ctx, data);
     this.drawHandIndicators(ctx, data);
+    if (data.dualHud && (data.gameState === 'playing' || data.gameState === 'paused')) {
+      this.drawDualScoreBadges(ctx, data);
+    }
     this.drawBuffVignette(ctx, data);
     this.drawFloatingTexts(ctx, data.texts);
 
@@ -488,7 +508,100 @@ export class GameRenderer {
     ctx.shadowBlur = 8;
     ctx.font = `600 ${Math.min(18, Math.max(13, width * 0.015))}px "PingFang SC", sans-serif`;
     ctx.fillStyle = '#f3dfc1';
-    ctx.fillText('挥手切开下方任意模式即刻开局 · 握拳弹飞炸弹 · 狂斩石榴暴击', width * 0.5, titleY + 38);
+    ctx.fillText('挥手切开模式水果开局 · 支持双人同屏 PK / 合作守护', width * 0.5, titleY + 38);
+    ctx.restore();
+  }
+
+  private drawDojoDivider(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, timeSec } = data;
+    const mid = width * 0.5;
+    ctx.save();
+
+    // 竹木分界柱
+    const grad = ctx.createLinearGradient(mid - 10, 0, mid + 10, 0);
+    grad.addColorStop(0, 'rgba(90, 50, 20, 0.15)');
+    grad.addColorStop(0.45, 'rgba(196, 145, 78, 0.92)');
+    grad.addColorStop(0.55, 'rgba(240, 210, 150, 0.95)');
+    grad.addColorStop(1, 'rgba(90, 50, 20, 0.15)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(mid - 7, 70, 14, height - 100);
+
+    ctx.strokeStyle = 'rgba(60, 30, 10, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(mid - 7, 70);
+    ctx.lineTo(mid - 7, height - 30);
+    ctx.moveTo(mid + 7, 70);
+    ctx.lineTo(mid + 7, height - 30);
+    ctx.stroke();
+
+    // 竹节
+    for (let y = 110; y < height - 50; y += 78) {
+      const wobble = Math.sin(timeSec * 1.4 + y * 0.02) * 1.5;
+      ctx.fillStyle = 'rgba(40, 20, 8, 0.55)';
+      ctx.fillRect(mid - 9, y + wobble, 18, 5);
+      ctx.fillStyle = 'rgba(255, 230, 180, 0.25)';
+      ctx.fillRect(mid - 8, y + 1 + wobble, 16, 1.5);
+    }
+
+    // 半区淡色氛围
+    const leftTint = ctx.createLinearGradient(0, 0, mid, 0);
+    leftTint.addColorStop(0, 'rgba(56, 189, 248, 0.08)');
+    leftTint.addColorStop(1, 'rgba(56, 189, 248, 0)');
+    ctx.fillStyle = leftTint;
+    ctx.fillRect(0, 0, mid, height);
+
+    const rightTint = ctx.createLinearGradient(mid, 0, width, 0);
+    rightTint.addColorStop(0, 'rgba(239, 35, 60, 0)');
+    rightTint.addColorStop(1, 'rgba(239, 35, 60, 0.1)');
+    ctx.fillStyle = rightTint;
+    ctx.fillRect(mid, 0, mid, height);
+
+    ctx.restore();
+  }
+
+  private drawDualScoreBadges(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const dual = data.dualHud;
+    if (!dual) return;
+    const { width, height } = data;
+    ctx.save();
+    ctx.textAlign = 'center';
+
+    const drawBadge = (
+      x: number,
+      label: string,
+      score: number,
+      combo: number,
+      color: string,
+    ) => {
+      ctx.fillStyle = 'rgba(20, 10, 4, 0.55)';
+      roundRect(ctx, x - 78, 78, 156, 54, 12);
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.font = '800 13px "PingFang SC", sans-serif';
+      ctx.fillStyle = color;
+      ctx.fillText(label, x, 98);
+      ctx.font = '900 22px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#fff6e5';
+      ctx.fillText(`${score}`, x, 122);
+      if (combo > 0) {
+        ctx.font = '700 11px "PingFang SC", sans-serif';
+        ctx.fillStyle = '#ffd166';
+        ctx.fillText(`连击 ${combo}x`, x, height - 28);
+      }
+    };
+
+    drawBadge(Math.max(100, width * 0.22), 'P1 冷钢青锋', dual.p1Score, dual.p1Combo, '#7dd3fc');
+    drawBadge(Math.min(width - 100, width * 0.78), 'P2 绯红烈焰', dual.p2Score, dual.p2Combo, '#ff6b6b');
+
+    if (data.gameMode === 'coop_guard' && dual.unionCritCount > 0) {
+      ctx.font = '800 13px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#ff8fab';
+      ctx.fillText(`合璧暴击 ×${dual.unionCritCount}`, width * 0.5, height - 28);
+    }
+
     ctx.restore();
   }
 
@@ -515,6 +628,11 @@ export class GameRenderer {
     const { width, height, runSummary, gameMode } = data;
     if (!runSummary) return;
 
+    if (runSummary.duel) {
+      this.drawDuelGameOver(ctx, data);
+      return;
+    }
+
     ctx.save();
     ctx.textAlign = 'center';
 
@@ -528,7 +646,8 @@ export class GameRenderer {
 
     const cardW = Math.min(540, width - 40);
     const hasNewAch = runSummary.newlyUnlocked.length > 0;
-    const cardH = hasNewAch ? 168 : 134;
+    const hasCoop = Boolean(runSummary.coop);
+    const cardH = hasNewAch ? 168 : hasCoop ? 150 : 134;
     const cx = (width - cardW) * 0.5;
     const cy = topY + 20;
 
@@ -573,7 +692,10 @@ export class GameRenderer {
 
     ctx.font = '600 14px "PingFang SC", sans-serif';
     ctx.fillStyle = '#e7d2b5';
-    const stats = `最高 ${runSummary.bestScore}  ·  切果 ${runSummary.slicedCount}  ·  连击 ${runSummary.maxCombo}x  ·  弹飞炸弹 ${runSummary.deflectedCount}`;
+    let stats = `最高 ${runSummary.bestScore}  ·  切果 ${runSummary.slicedCount}  ·  连击 ${runSummary.maxCombo}x  ·  弹飞炸弹 ${runSummary.deflectedCount}`;
+    if (runSummary.coop) {
+      stats = `合璧暴击 ${runSummary.coop.unionCritCount}  ·  剩余生命 ${runSummary.coop.sharedLivesLeft}  ·  ${stats}`;
+    }
     ctx.fillText(stats, infoCenterX, cy + 104);
 
     if (hasNewAch) {
@@ -587,6 +709,68 @@ export class GameRenderer {
     ctx.fillStyle = '#f6c453';
     ctx.fillText('直接挥手切开下方水果即可再来一局', width * 0.5, cy + cardH + 28);
 
+    ctx.restore();
+  }
+
+  private drawDuelGameOver(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { width, height, runSummary } = data;
+    if (!runSummary?.duel) return;
+    const duel = runSummary.duel;
+
+    ctx.save();
+    ctx.textAlign = 'center';
+    const topY = Math.max(96, height * 0.15);
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+    ctx.shadowBlur = 16;
+
+    ctx.font = `900 ${Math.min(42, Math.max(26, width * 0.038))}px "PingFang SC", sans-serif`;
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('双人分屏 PK · 道场结算', width * 0.5, topY);
+
+    const winnerText =
+      duel.winner === 'draw'
+        ? '平局！势均力敌'
+        : `${sideLabel(duel.winner)} 获胜!`;
+    ctx.font = '800 26px "PingFang SC", sans-serif';
+    ctx.fillStyle = duel.winner === 'p2' ? '#ff6b6b' : duel.winner === 'p1' ? '#7dd3fc' : '#ffe28a';
+    ctx.fillText(winnerText, width * 0.5, topY + 36);
+
+    ctx.font = '700 15px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText(`MVP · ${sideLabel(duel.mvpSide)}（${duel.mvpReason}）`, width * 0.5, topY + 64);
+
+    const cardW = Math.min(620, width - 36);
+    const cardH = 120;
+    const cx = (width - cardW) * 0.5;
+    const cy = topY + 80;
+    ctx.shadowBlur = 20;
+    ctx.fillStyle = 'rgba(26, 13, 6, 0.88)';
+    roundRect(ctx, cx, cy, cardW, cardH, 16);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(246, 196, 83, 0.55)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    const drawSide = (side: 'p1' | 'p2', x: number, color: string) => {
+      const s = side === 'p1' ? duel.p1 : duel.p2;
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = color;
+      ctx.font = '800 15px "PingFang SC", sans-serif';
+      ctx.fillText(sideLabel(side), x, cy + 32);
+      ctx.fillStyle = '#fff6e5';
+      ctx.font = '900 28px "PingFang SC", sans-serif';
+      ctx.fillText(`${s.score}`, x, cy + 64);
+      ctx.fillStyle = '#e7d2b5';
+      ctx.font = '600 12px "PingFang SC", sans-serif';
+      ctx.fillText(`切果 ${s.slicedCount} · 连击 ${s.maxCombo}x · 弹飞 ${s.deflectedCount}`, x, cy + 92);
+    };
+
+    drawSide('p1', cx + cardW * 0.28, '#7dd3fc');
+    drawSide('p2', cx + cardW * 0.72, '#ff6b6b');
+
+    ctx.font = '600 14px "PingFang SC", sans-serif';
+    ctx.fillStyle = '#f6c453';
+    ctx.fillText('挥手切开下方水果再来一局 · 或切换模式', width * 0.5, cy + cardH + 28);
     ctx.restore();
   }
 
@@ -663,27 +847,37 @@ export class GameRenderer {
   }
 
   private drawBlades(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
-    const skin = BLADE_SKINS[data.bladeSkin] ?? BLADE_SKINS.steel;
-    let outerColor = skin.outerColor;
-    let glowColor = skin.glowColor;
-    let coreColor = skin.coreColor;
-
-    if (data.frenzyRemaining > 0) {
-      outerColor = '#ffd60a';
-      glowColor = '#ff9500';
-      coreColor = '#fffdf0';
-    } else if (data.frostRemaining > 0) {
-      outerColor = '#72efdd';
-      glowColor = '#00b4d8';
-      coreColor = '#ffffff';
-    } else if (data.comboHeat >= 3 && data.bladeSkin === 'steel') {
-      outerColor = '#ff6b6b';
-      glowColor = '#ff3b30';
-    }
+    const defaultSkin = BLADE_SKINS[data.bladeSkin] ?? BLADE_SKINS.steel;
+    const dualActive = Boolean(data.dualHud);
 
     for (const track of data.bladeTracks) {
       const pts = track.points;
       if (pts.length < 2) continue;
+
+      const owner = data.handSideByTrack?.get(track.id);
+      const skin =
+        dualActive && owner === 'p2'
+          ? BLADE_SKINS.crimson
+          : dualActive && owner === 'p1'
+            ? BLADE_SKINS.steel
+            : defaultSkin;
+
+      let outerColor = skin.outerColor;
+      let glowColor = skin.glowColor;
+      let coreColor = skin.coreColor;
+
+      if (data.frenzyRemaining > 0) {
+        outerColor = '#ffd60a';
+        glowColor = '#ff9500';
+        coreColor = '#fffdf0';
+      } else if (data.frostRemaining > 0) {
+        outerColor = '#72efdd';
+        glowColor = '#00b4d8';
+        coreColor = '#ffffff';
+      } else if (data.comboHeat >= 3 && skin.id === 'steel') {
+        outerColor = '#ff6b6b';
+        glowColor = '#ff3b30';
+      }
 
       const leftOuter: Array<{ x: number; y: number }> = [];
       const rightOuter: Array<{ x: number; y: number }> = [];
@@ -762,9 +956,16 @@ export class GameRenderer {
 
   private drawHandIndicators(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
     const { width, height, hands, timeSec, bladeSkin } = data;
-    const skin = BLADE_SKINS[bladeSkin] ?? BLADE_SKINS.steel;
+    const defaultSkin = BLADE_SKINS[bladeSkin] ?? BLADE_SKINS.steel;
+    const dualActive = Boolean(data.dualHud);
 
     for (const hand of hands) {
+      const skin =
+        dualActive && hand.owner === 'p2'
+          ? BLADE_SKINS.crimson
+          : dualActive && hand.owner === 'p1'
+            ? BLADE_SKINS.steel
+            : defaultSkin;
       ctx.save();
       ctx.translate(hand.x, hand.y);
 

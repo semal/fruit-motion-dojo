@@ -11,7 +11,14 @@ export const APP_VERSION = '1.0.0';
 
 export const MODE_META: Record<
   GameMode,
-  { name: string; shortDesc: string; durationSec: number; hasLives: boolean; hasBombs: boolean }
+  {
+    name: string;
+    shortDesc: string;
+    durationSec: number;
+    hasLives: boolean;
+    hasBombs: boolean;
+    dual: boolean;
+  }
 > = {
   classic: {
     name: '经典模式',
@@ -19,6 +26,7 @@ export const MODE_META: Record<
     durationSec: 0,
     hasLives: true,
     hasBombs: true,
+    dual: false,
   },
   arcade: {
     name: '60秒街机',
@@ -26,6 +34,7 @@ export const MODE_META: Record<
     durationSec: 60,
     hasLives: false,
     hasBombs: true,
+    dual: false,
   },
   zen: {
     name: '90秒禅意',
@@ -33,6 +42,23 @@ export const MODE_META: Record<
     durationSec: 90,
     hasLives: false,
     hasBombs: false,
+    dual: false,
+  },
+  duel_pk: {
+    name: '双人分屏 PK',
+    shortDesc: '左右半区对决 · 60 秒独立计分',
+    durationSec: 60,
+    hasLives: false,
+    hasBombs: true,
+    dual: true,
+  },
+  coop_guard: {
+    name: '双人合作守护',
+    shortDesc: '共享 5 命 · 跨界合璧暴击',
+    durationSec: 0,
+    hasLives: true,
+    hasBombs: true,
+    dual: true,
   },
 };
 

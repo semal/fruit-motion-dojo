@@ -8,7 +8,7 @@ const PROFILE_SCHEMA_VERSION = 1;
 export function createDefaultProfile(): PlayerProfile {
   return {
     schemaVersion: PROFILE_SCHEMA_VERSION,
-    bestScores: { classic: 0, arcade: 0, zen: 0 },
+    bestScores: { classic: 0, arcade: 0, zen: 0, duel_pk: 0, coop_guard: 0 },
     totalGames: 0,
     totalSliced: 0,
     totalDeflected: 0,
@@ -82,9 +82,9 @@ export function saveProfile(profile: PlayerProfile): void {
 
 export function computeDojoRank(mode: GameMode, score: number): 'S' | 'A' | 'B' | 'C' {
   const thresholds =
-    mode === 'classic'
+    mode === 'classic' || mode === 'coop_guard'
       ? { s: 80, a: 45, b: 20 }
-      : mode === 'arcade'
+      : mode === 'arcade' || mode === 'duel_pk'
         ? { s: 95, a: 55, b: 25 }
         : { s: 120, a: 70, b: 35 };
 

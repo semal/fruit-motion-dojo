@@ -23,7 +23,7 @@ test.describe('P0 · 战绩、成就与存档', () => {
 
     // 档案落盘
     expect(await readProfileStorage(page)).toMatchObject({
-      bestScores: { classic: 2, arcade: 0, zen: 0 },
+      bestScores: { classic: 2, arcade: 0, zen: 0, duel_pk: 0, coop_guard: 0 },
       totalGames: 1,
       totalSliced: 1,
       unlockedAchievements: ['first_blood'],
@@ -81,7 +81,7 @@ test.describe('P0 · 战绩、成就与存档', () => {
     await endGame(page);
 
     expect(await readProfileStorage(page)).toMatchObject({
-      bestScores: { classic: 0, arcade: 86, zen: 0 },
+      bestScores: { classic: 0, arcade: 86, zen: 0, duel_pk: 0, coop_guard: 0 },
       totalGames: 1,
       unlockedAchievements: expect.arrayContaining(['first_blood', 'score_80']),
     });

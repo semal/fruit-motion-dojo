@@ -91,6 +91,7 @@ export class HandTracker {
   private quality: QualityPreset = 'balanced';
   private simulatedSlowdown = false;
   private effectiveResLabel = '--';
+  private numHands: 2 | 4 = 2;
 
   private motion = new HandMotionTracker('medium', 'exact');
   private adaptive = new AdaptivePerformanceController();
@@ -171,6 +172,34 @@ export class HandTracker {
 
   public setSensitivity(level: SensitivityLevel): void {
     this.motion.setSensitivity(level);
+  }
+
+  public getNumHands(): 2 | 4 {
+    return this.numHands;
+  }
+
+  /**
+   * 按需动态切换追踪手数：单人模式保持 2 以节省算力，双人同屏切到 4。
+   * Worker / 主线程均优先走 setOptions；失败时静默保持当前配置不阻断游玩。
+   */
+  public async setNumHands(count: 2 | 4): Promise<void> {
+    if (count === this.numHands) return;
+    this.numHands = count;
+    this.motion.setMaxHands(count);
+
+    if (this.status !== 'ready') return;
+
+    try {
+      if (this.worker && this.workerReady) {
+        this.worker.postMessage({ type: 'setNumHands', numHands: count } satisfies WorkerRequest);
+        return;
+      }
+      if (this.landmarker) {
+        await this.landmarker.setOptions({ numHands: count });
+      }
+    } catch {
+      // 切换失败不阻断：仍以 motion 槽位上限过滤输出
+    }
   }
 
   public setModelSourceMode(mode: ModelSourceMode): void {
@@ -550,7 +579,7 @@ export class HandTracker {
           wasmLoaderBuffer: assets.wasmLoaderBuffer,
           wasmBinaryBuffer: assets.wasmBinaryBuffer,
           modelBuffer: assets.modelBuffer,
-          numHands: 2,
+          numHands: this.numHands,
           minConfidence: 0.42,
         };
         // 零拷贝转移已缓存/已下载的 ArrayBuffer，加速 Worker 初始化
@@ -658,7 +687,7 @@ export class HandTracker {
               delegate,
             },
             runningMode: 'VIDEO',
-            numHands: 2,
+            numHands: this.numHands,
             minHandDetectionConfidence: 0.42,
             minHandPresenceConfidence: 0.42,
             minTrackingConfidence: 0.42,

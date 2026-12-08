@@ -127,7 +127,13 @@ describe('玩家档案 PlayerProfile', () => {
     );
     const profile = loadProfile();
     expect(profile.totalGames).toBe(3);
-    expect(profile.bestScores).toEqual({ classic: 12, arcade: 0, zen: 0 });
+    expect(profile.bestScores).toEqual({
+      classic: 12,
+      arcade: 0,
+      zen: 0,
+      duel_pk: 0,
+      coop_guard: 0,
+    });
     expect(profile.unlockedAchievements).toEqual([]);
   });
 
@@ -196,7 +202,7 @@ describe('战绩合并与成就判定', () => {
   it('低分对局不覆盖最高分，isNewBest=false', () => {
     const profile: PlayerProfile = {
       ...createDefaultProfile(),
-      bestScores: { classic: 50, arcade: 0, zen: 0 },
+      bestScores: { classic: 50, arcade: 0, zen: 0, duel_pk: 0, coop_guard: 0 },
       totalGames: 4,
       unlockedAchievements: ['first_blood'],
     };
