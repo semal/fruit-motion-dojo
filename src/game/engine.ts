@@ -184,6 +184,7 @@ export class GameEngine {
     this.tracker.setSensitivity(next.sensitivity);
     this.tracker.setMappingMode(next.mappingMode);
     this.tracker.setIncludeSkeleton(next.showSkeleton);
+    this.tracker.setModelSourceMode(next.modelSourceMode);
     void this.tracker.setQuality(next.quality);
 
     this.sound.setEnabled(!next.muted);

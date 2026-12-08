@@ -11,14 +11,18 @@ import {
   HudSnapshot,
   InferenceThreadMode,
   MappingMode,
+  ModelSourceMode,
   PlayerProfile,
   QualityPreset,
   SensitivityLevel,
   UserSettings,
   VisionDiagnostics,
 } from './game/types';
+import { PwaStatusSnapshot, registerPwaServiceWorker } from './pwa/registerSw';
 import { AdaptiveDecision } from './vision/adaptivePerformance';
 import { HandTracker, TrackerStatus } from './vision/handTracker';
+import { defaultModelCacheStore, formatBytes } from './vision/modelCache';
+import { ModelLoadProgress } from './vision/modelLoader';
 
 const videoEl = document.getElementById('camera-video') as HTMLVideoElement;
 const canvasEl = document.getElementById('game-canvas') as HTMLCanvasElement;
@@ -42,6 +46,7 @@ const diagMsEl = document.getElementById('diag-ms') as HTMLElement;
 const diagTierEl = document.getElementById('diag-tier') as HTMLElement;
 const diagResEl = document.getElementById('diag-res') as HTMLElement;
 const diagDelegateEl = document.getElementById('diag-delegate') as HTMLElement;
+const diagModelSourceEl = document.getElementById('diag-model-source') as HTMLElement;
 const diagLightEl = document.getElementById('diag-light') as HTMLElement;
 const diagDistEl = document.getElementById('diag-dist') as HTMLElement;
 const diagHandsEl = document.getElementById('diag-hands') as HTMLElement;
@@ -56,6 +61,21 @@ const calSubtextEl = document.getElementById('cal-subtext') as HTMLElement;
 const calLightPillEl = document.getElementById('cal-light-pill') as HTMLElement;
 const calDistPillEl = document.getElementById('cal-dist-pill') as HTMLElement;
 const btnSkipCalibration = document.getElementById('btn-skip-calibration') as HTMLButtonElement;
+
+const modelLoaderOverlayEl = document.getElementById('model-loader-overlay') as HTMLElement;
+const modelLoaderCardEl = document.getElementById('model-loader-card') as HTMLElement;
+const loaderIconEl = document.getElementById('loader-icon') as HTMLElement;
+const loaderTitleEl = document.getElementById('loader-title') as HTMLElement;
+const loaderSubtitleEl = document.getElementById('loader-subtitle') as HTMLElement;
+const loaderPercentEl = document.getElementById('loader-percent') as HTMLElement;
+const loaderBarTrackEl = document.getElementById('loader-bar-track') as HTMLElement;
+const loaderBarFillEl = document.getElementById('loader-bar-fill') as HTMLElement;
+const loaderSourceBadgeEl = document.getElementById('loader-source-badge') as HTMLElement;
+const loaderBytesEl = document.getElementById('loader-bytes') as HTMLElement;
+const loaderErrorDetailEl = document.getElementById('loader-error-detail') as HTMLElement;
+const btnRetryModel = document.getElementById('btn-retry-model') as HTMLButtonElement;
+const btnRetrySwitchSource = document.getElementById('btn-retry-switch-source') as HTMLButtonElement;
+const btnCancelModelLoad = document.getElementById('btn-cancel-model-load') as HTMLButtonElement;
 
 const toastContainerEl = document.getElementById('toast-container') as HTMLElement;
 
@@ -81,6 +101,10 @@ const segSensitivity = document.getElementById('seg-sensitivity') as HTMLElement
 const segMapping = document.getElementById('seg-mapping') as HTMLElement;
 const segQuality = document.getElementById('seg-quality') as HTMLElement;
 const segSkin = document.getElementById('seg-skin') as HTMLElement;
+const segModelSource = document.getElementById('seg-model-source') as HTMLElement;
+const modelCacheStatusEl = document.getElementById('model-cache-status') as HTMLElement;
+const pwaOfflineStatusEl = document.getElementById('pwa-offline-status') as HTMLElement;
+const btnClearModelCache = document.getElementById('btn-clear-model-cache') as HTMLButtonElement;
 const volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
 const volumeLabel = document.getElementById('volume-label') as HTMLElement;
 const btnMuteToggle = document.getElementById('btn-mute-toggle') as HTMLButtonElement;
@@ -122,6 +146,8 @@ const THREAD_LABELS: Record<InferenceThreadMode, string> = {
 
 let settings: UserSettings = loadSettings();
 const sound = new SoundEngine();
+let loaderHideTimer: number | null = null;
+let lastPwaOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
 
 function showToast(icon: string, title: string, desc: string, durationMs = 4200): void {
   const el = document.createElement('div');
@@ -152,6 +178,82 @@ function handlePerformanceChange(decision: AdaptiveDecision): void {
   }
 }
 
+function hideModelLoaderOverlay(): void {
+  if (loaderHideTimer !== null) {
+    window.clearTimeout(loaderHideTimer);
+    loaderHideTimer = null;
+  }
+  modelLoaderOverlayEl.classList.add('hidden');
+}
+
+function handleModelProgress(progress: ModelLoadProgress): void {
+  if (loaderHideTimer !== null) {
+    window.clearTimeout(loaderHideTimer);
+    loaderHideTimer = null;
+  }
+
+  modelLoaderOverlayEl.classList.remove('hidden');
+  const isError = progress.phase === 'error';
+  modelLoaderCardEl.classList.toggle('is-error', isError);
+
+  const pct = Math.max(0, Math.min(100, Math.round(progress.percent)));
+  loaderPercentEl.textContent = isError ? '失败' : `${pct}%`;
+  loaderBarFillEl.style.width = `${isError ? 100 : pct}%`;
+  loaderBarTrackEl.setAttribute('aria-valuenow', String(pct));
+
+  loaderSourceBadgeEl.textContent = progress.fromCache
+    ? '⚡ 命中本地持久化缓存'
+    : `来源：${progress.sourceLabel}`;
+
+  if (progress.totalBytes > 1 && !isError) {
+    loaderBytesEl.textContent = `${formatBytes(progress.loadedBytes)} / ${formatBytes(progress.totalBytes)}`;
+  } else if (progress.phase === 'ready') {
+    loaderBytesEl.textContent = '就绪';
+  } else {
+    loaderBytesEl.textContent = '--';
+  }
+
+  btnRetryModel.classList.toggle('hidden', !isError);
+  btnRetrySwitchSource.classList.toggle('hidden', !isError);
+  btnCancelModelLoad.textContent = isError ? '🖱️ 继续鼠标畅玩' : '🖱️ 先用鼠标玩';
+
+  if (isError) {
+    loaderIconEl.textContent = '⚠️';
+    loaderTitleEl.textContent = '手势模型加载失败';
+    loaderSubtitleEl.textContent = progress.message;
+    if (progress.errorDetail) {
+      loaderErrorDetailEl.textContent = progress.errorDetail;
+      loaderErrorDetailEl.classList.remove('hidden');
+    } else {
+      loaderErrorDetailEl.classList.add('hidden');
+    }
+    return;
+  }
+
+  loaderErrorDetailEl.classList.add('hidden');
+
+  if (progress.phase === 'ready') {
+    loaderIconEl.textContent = progress.fromCache ? '⚡' : '✅';
+    loaderTitleEl.textContent = progress.fromCache ? '命中本地缓存 · 极速启动' : '模型已就绪并写入离线缓存';
+    loaderSubtitleEl.textContent = progress.message;
+    void refreshCacheUi();
+    loaderHideTimer = window.setTimeout(() => {
+      modelLoaderOverlayEl.classList.add('hidden');
+      loaderHideTimer = null;
+    }, 900);
+    return;
+  }
+
+  loaderIconEl.textContent = progress.fromCache ? '⚡' : '📦';
+  loaderTitleEl.textContent =
+    progress.phase === 'initializing'
+      ? '正在初始化手势推理引擎...'
+      : progress.attemptIndex && progress.attemptIndex > 1
+        ? `正在自动切换备用源 (${progress.attemptIndex}/${progress.totalAttempts ?? progress.attemptIndex})...`
+        : '正在下载 MediaPipe 手势模型...';
+  loaderSubtitleEl.textContent = progress.message;
+}
+
 function updateCameraUi(status: TrackerStatus, msg: string): void {
   statusDotEl.className = 'status-dot';
   if (status === 'ready') {
@@ -180,6 +282,7 @@ function updateCameraUi(status: TrackerStatus, msg: string): void {
 const tracker = new HandTracker(videoEl, {
   onStatusChange: updateCameraUi,
   onPerformanceChange: handlePerformanceChange,
+  onModelProgress: handleModelProgress,
 });
 
 // 支持 URL 参数 ?simSlow=1 快速进入弱算力模拟验证
@@ -187,6 +290,36 @@ const urlParams = new URLSearchParams(window.location.search);
 if (urlParams.get('simSlow') === '1') {
   tracker.setSimulatedSlowdown(true);
 }
+
+async function refreshCacheUi(): Promise<void> {
+  const summary = await defaultModelCacheStore.inspect();
+  if (!summary.supported) {
+    modelCacheStatusEl.textContent = '浏览器不支持 Cache Storage';
+    btnClearModelCache.disabled = true;
+    return;
+  }
+  if (summary.cached) {
+    modelCacheStatusEl.textContent = `已缓存 (${summary.entryCount} 项 · ${formatBytes(summary.totalBytes)})`;
+    btnClearModelCache.disabled = false;
+  } else {
+    modelCacheStatusEl.textContent = '尚未缓存（首次开镜自动写入）';
+    btnClearModelCache.disabled = true;
+  }
+}
+
+function updatePwaStatusUi(snapshot: PwaStatusSnapshot): void {
+  pwaOfflineStatusEl.textContent = snapshot.message;
+  if (lastPwaOnline && !snapshot.online) {
+    showToast('📡', '已切换至离线模式', 'PWA 本地缓存生效，可继续离线试玩与体感切果', 4500);
+  } else if (!lastPwaOnline && snapshot.online) {
+    showToast('🌐', '网络已恢复', '已重新连接网络，模型镜像与在线更新可用', 3200);
+  }
+  lastPwaOnline = snapshot.online;
+}
+
+registerPwaServiceWorker({
+  onStatusChange: updatePwaStatusUi,
+});
 
 function renderProfileModal(profile: PlayerProfile): void {
   const bestOverall = Math.max(
@@ -322,6 +455,10 @@ function updateHud(snap: HudSnapshot): void {
     diagTierEl.textContent = d.adaptiveTierLabel;
     diagResEl.textContent = d.effectiveResolution;
     diagDelegateEl.textContent = d.delegate;
+    const initStr =
+      d.modelInitMs && d.modelInitMs > 0 ? ` (${(d.modelInitMs / 1000).toFixed(2)}s)` : '';
+    diagModelSourceEl.textContent =
+      d.modelSource && d.modelSource !== '--' ? `${d.modelSource}${initStr}` : '--';
     diagLightEl.textContent =
       d.lightingStatus === 'unknown' ? '--' : `${LIGHT_LABELS[d.lightingStatus]} (${d.lightingLuma})`;
     diagDistEl.textContent = DIST_LABELS[d.distanceStatus];
@@ -367,6 +504,7 @@ function syncSettingsUi(): void {
   markSegSelected(segMapping, settings.mappingMode);
   markSegSelected(segQuality, settings.quality);
   markSegSelected(segSkin, settings.bladeSkin);
+  markSegSelected(segModelSource, settings.modelSourceMode);
   syncSimSlowButton();
 }
 
@@ -389,6 +527,7 @@ function updateSettings(patch: Partial<UserSettings>): void {
 }
 
 syncSettingsUi();
+void refreshCacheUi();
 renderProfileModal(engine.getProfile());
 engine.start();
 
@@ -427,23 +566,59 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+async function startCameraWithCalibration(): Promise<void> {
+  const ok = await tracker.start();
+  if (ok && !settings.calibrationCompleted) {
+    engine.startCalibration();
+  }
+}
+
 async function toggleCamera(): Promise<void> {
   sound.unlock();
   if (tracker.getStatus() === 'ready') {
     if (engine.isCalibrating()) {
       engine.skipCalibration();
     }
+    hideModelLoaderOverlay();
     tracker.stop();
   } else if (tracker.getStatus() !== 'loading') {
-    const ok = await tracker.start();
-    if (ok && !settings.calibrationCompleted) {
-      engine.startCalibration();
-    }
+    await startCameraWithCalibration();
   }
 }
 
 btnEnableCamera.addEventListener('click', () => void toggleCamera());
 btnCameraToggle.addEventListener('click', () => void toggleCamera());
+
+btnRetryModel.addEventListener('click', () => {
+  sound.unlock();
+  void startCameraWithCalibration();
+});
+
+btnRetrySwitchSource.addEventListener('click', () => {
+  sound.unlock();
+  const order: ModelSourceMode[] = ['auto', 'cdn-first', 'local-only'];
+  const next = order[(order.indexOf(settings.modelSourceMode) + 1) % order.length];
+  updateSettings({ modelSourceMode: next });
+  tracker.resetLoadedRuntime();
+  showToast(
+    '🌐',
+    '已切换模型加载策略',
+    next === 'cdn-first'
+      ? '切换为 CDN 镜像优先，正在重新下载...'
+      : next === 'local-only'
+        ? '切换为仅本地自托管 (./models/)，正在尝试...'
+        : '切换为自动回退模式，正在重新下载...',
+    3200,
+  );
+  void startCameraWithCalibration();
+});
+
+btnCancelModelLoad.addEventListener('click', () => {
+  sound.unlock();
+  tracker.cancelLoading();
+  hideModelLoaderOverlay();
+  bannerEl.classList.add('hidden');
+});
 
 btnSkipCalibration.addEventListener('click', () => {
   sound.unlock();
@@ -492,6 +667,7 @@ btnProfile.addEventListener('click', () => {
 btnSettings.addEventListener('click', () => {
   engine.pauseIfPlaying();
   syncSettingsUi();
+  void refreshCacheUi();
   settingsModal.classList.remove('hidden');
 });
 
@@ -533,6 +709,22 @@ segQuality.addEventListener('click', (e) => {
 segSkin.addEventListener('click', (e) => {
   const val = (e.target as HTMLElement).closest('button')?.dataset.val as BladeSkinId | undefined;
   if (val) updateSettings({ bladeSkin: val });
+});
+
+segModelSource.addEventListener('click', (e) => {
+  const val = (e.target as HTMLElement).closest('button')?.dataset.val as ModelSourceMode | undefined;
+  if (val) {
+    updateSettings({ modelSourceMode: val });
+    tracker.resetLoadedRuntime();
+  }
+});
+
+btnClearModelCache.addEventListener('click', () => {
+  void defaultModelCacheStore.clear().then(async () => {
+    tracker.resetLoadedRuntime();
+    await refreshCacheUi();
+    showToast('🗑️', '模型离线缓存已清理', '下次开启体感将按当前策略重新下载并写入缓存', 3400);
+  });
 });
 
 volumeSlider.addEventListener('input', () => {

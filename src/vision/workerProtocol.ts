@@ -8,8 +8,9 @@ export interface RawHandDetection {
 export type WorkerRequest =
   | {
       type: 'init';
-      wasmUrls: string[];
-      modelUrls: string[];
+      wasmLoaderBuffer: ArrayBuffer;
+      wasmBinaryBuffer: ArrayBuffer;
+      modelBuffer: ArrayBuffer;
       numHands: number;
       minConfidence: number;
     }

@@ -5,6 +5,10 @@ node_modules/
 dist/
 dist-ssr/
 
+# Optional self-hosted model & WASM assets fetched via `npm run fetch-models`
+public/models/*
+!public/models/.gitkeep
+
 # Test & coverage outputs
 coverage/
 test-results/

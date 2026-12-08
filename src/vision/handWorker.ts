@@ -1,4 +1,4 @@
-import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
+import { HandLandmarker } from '@mediapipe/tasks-vision';
 import { RawHandDetection, WorkerRequest, WorkerResponse } from './workerProtocol';
 
 interface WorkerScopeLike {
@@ -15,9 +15,15 @@ function post(msg: WorkerResponse): void {
   scope.postMessage(msg);
 }
 
-async function initHandLandmarker(
-  wasmUrls: string[],
-  modelUrls: string[],
+/**
+ * 直接从零拷贝传入的持久化缓存 / 下载 ArrayBuffer 实例化 HandLandmarker：
+ * - 每次 delegate 尝试生成独立的 blob: URL，避免 GPU 失败后 ES Module 缓存导致 ModuleFactory 未重新挂载；
+ * - wasm 二进制附带 application/wasm MIME，支持 WebAssembly.instantiateStreaming 极速编译。
+ */
+async function initHandLandmarkerFromBuffers(
+  wasmLoaderBuffer: ArrayBuffer,
+  wasmBinaryBuffer: ArrayBuffer,
+  modelBuffer: ArrayBuffer,
   numHands: number,
   minConfidence: number,
 ): Promise<'GPU' | 'CPU'> {
@@ -25,40 +31,39 @@ async function initHandLandmarker(
   const offscreenCanvas =
     typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : undefined;
 
-  // 在 ES Module Worker 中优先使用 useModule=true 加载 vision_wasm_module_internal.js；
-  // 若目标环境以 classic Worker 运行，则自动回退 useModule=false
-  for (const wasmUrl of wasmUrls) {
-    for (const useModule of [true, false]) {
-      let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
-      try {
-        vision = await FilesetResolver.forVisionTasks(wasmUrl, useModule);
-      } catch (err) {
-        lastErr = err;
-        continue;
-      }
-
-      for (const modelUrl of modelUrls) {
-        for (const delegate of ['GPU', 'CPU'] as const) {
-          try {
-            landmarker = await HandLandmarker.createFromOptions(vision, {
-              baseOptions: {
-                modelAssetPath: modelUrl,
-                delegate,
-              },
-              canvas: offscreenCanvas,
-              runningMode: 'VIDEO',
-              numHands,
-              minHandDetectionConfidence: minConfidence,
-              minHandPresenceConfidence: minConfidence,
-              minTrackingConfidence: minConfidence,
-            });
-            lastVideoTimestampMs = 0;
-            return delegate;
-          } catch (err) {
-            lastErr = err;
-          }
-        }
-      }
+  for (const delegate of ['GPU', 'CPU'] as const) {
+    const loaderBlobUrl = URL.createObjectURL(
+      new Blob([wasmLoaderBuffer], { type: 'text/javascript' }),
+    );
+    const wasmBlobUrl = URL.createObjectURL(
+      new Blob([wasmBinaryBuffer], { type: 'application/wasm' }),
+    );
+    try {
+      landmarker = await HandLandmarker.createFromOptions(
+        {
+          wasmLoaderPath: loaderBlobUrl,
+          wasmBinaryPath: wasmBlobUrl,
+        },
+        {
+          baseOptions: {
+            modelAssetBuffer: new Uint8Array(modelBuffer.slice(0)),
+            delegate,
+          },
+          canvas: offscreenCanvas,
+          runningMode: 'VIDEO',
+          numHands,
+          minHandDetectionConfidence: minConfidence,
+          minHandPresenceConfidence: minConfidence,
+          minTrackingConfidence: minConfidence,
+        },
+      );
+      lastVideoTimestampMs = 0;
+      return delegate;
+    } catch (err) {
+      lastErr = err;
+    } finally {
+      URL.revokeObjectURL(loaderBlobUrl);
+      URL.revokeObjectURL(wasmBlobUrl);
     }
   }
 
@@ -78,9 +83,10 @@ scope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   if (msg.type === 'init') {
     try {
-      const delegate = await initHandLandmarker(
-        msg.wasmUrls,
-        msg.modelUrls,
+      const delegate = await initHandLandmarkerFromBuffers(
+        msg.wasmLoaderBuffer,
+        msg.wasmBinaryBuffer,
+        msg.modelBuffer,
         msg.numHands,
         msg.minConfidence,
       );

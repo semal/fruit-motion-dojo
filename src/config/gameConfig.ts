@@ -104,6 +104,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   showSkeleton: false,
   showDiagnostics: false,
   calibrationCompleted: false,
+  modelSourceMode: 'auto',
 };
 
 export const ACHIEVEMENTS: AchievementDef[] = [
