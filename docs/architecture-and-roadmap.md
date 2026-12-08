@@ -64,7 +64,7 @@ src/
 - **GitHub Pages**（子路径部署同样兼容）
 
 ### 4. 后续版本规划建议
-- **v1.1**：模型离线缓存（Service Worker + Cache Storage / 可选本地 `public/models/`），弱网秒开。
+- **v1.1**（已完成）：模型离线缓存（Service Worker + Cache Storage + `npm run fetch-models` 本地自托管回退 + 真实进度条与重试），弱网与离线秒开（详见 `docs/offline-and-model-hosting.md`）。
 - **v1.2**：Web Worker 离屏推理（OffscreenCanvas + `ImageBitmap`），彻底解放低配笔记本主线程。
 - **v1.3**：双人同屏合作 / 分屏 PK 模式（利用已有的双槽位追踪扩展为左右半屏独立计分）。
 - **v1.4**：轻量云端排行榜与战绩分享海报生成（直接 Canvas 导出战绩图）。

@@ -58,6 +58,7 @@
         <div class="diag-row"><span>性能档位</span><strong id="diag-tier">全速原生</strong></div>
         <div class="diag-row"><span>采样尺寸</span><strong id="diag-res">--</strong></div>
         <div class="diag-row"><span>算力后端</span><strong id="diag-delegate">--</strong></div>
+        <div class="diag-row"><span>模型来源</span><strong id="diag-model-source">--</strong></div>
         <div class="diag-row"><span>环境光线</span><strong id="diag-light">--</strong></div>
         <div class="diag-row"><span>手部距离</span><strong id="diag-dist">--</strong></div>
         <div class="diag-row"><span>追踪手数</span><strong id="diag-hands">0</strong></div>
@@ -82,6 +83,35 @@
           <div class="cal-env-row">
             <span class="cal-env-pill green" id="cal-light-pill">🟢 光线检测中</span>
             <span class="cal-env-pill green" id="cal-dist-pill">🟢 站位检测中</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 模型下载进度与失败重试浮层 -->
+      <section id="model-loader-overlay" class="model-loader-overlay hidden" aria-live="polite">
+        <div class="model-loader-card" id="model-loader-card">
+          <div class="loader-header">
+            <div class="loader-title-group">
+              <span class="loader-icon" id="loader-icon">📦</span>
+              <div>
+                <h3 id="loader-title">正在准备手势识别模型...</h3>
+                <p id="loader-subtitle">首次开启将持久化缓存至浏览器，下次打开秒级启动</p>
+              </div>
+            </div>
+            <span class="loader-percent" id="loader-percent">0%</span>
+          </div>
+          <div class="loader-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="loader-bar-track">
+            <div class="loader-bar-fill" id="loader-bar-fill" style="width: 0%"></div>
+          </div>
+          <div class="loader-meta">
+            <span id="loader-source-badge" class="loader-badge">来源：检测中</span>
+            <span id="loader-bytes" class="loader-bytes">0 MB / --</span>
+          </div>
+          <p id="loader-error-detail" class="loader-error-detail hidden"></p>
+          <div class="loader-actions" id="loader-actions">
+            <button id="btn-retry-model" class="btn-primary btn-sm hidden">🔄 重新下载</button>
+            <button id="btn-retry-switch-source" class="btn-ghost btn-sm hidden">🌐 切换加载源并重试</button>
+            <button id="btn-cancel-model-load" class="btn-ghost btn-sm">🖱️ 先用鼠标玩</button>
           </div>
         </div>
       </section>
@@ -171,6 +201,28 @@
               <div class="volume-row">
                 <button id="btn-mute-toggle" class="btn-ghost btn-sm">🔊 开启</button>
                 <input id="volume-slider" type="range" min="0" max="100" value="85" />
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>模型加载策略与离线自托管回退</label>
+              <div class="seg-control" id="seg-model-source">
+                <button data-val="auto">自动（本地优先+镜像）</button>
+                <button data-val="cdn-first">CDN 镜像优先</button>
+                <button data-val="local-only">仅本地自托管</button>
+              </div>
+              <div class="cache-status-card">
+                <div class="cache-status-info">
+                  <div class="cache-line">
+                    <span>持久化模型缓存</span>
+                    <strong id="model-cache-status">检查中...</strong>
+                  </div>
+                  <div class="cache-line">
+                    <span>PWA 离线能力</span>
+                    <strong id="pwa-offline-status">初始化中...</strong>
+                  </div>
+                </div>
+                <button id="btn-clear-model-cache" class="btn-ghost btn-sm">🗑️ 清理模型缓存</button>
               </div>
             </div>
 

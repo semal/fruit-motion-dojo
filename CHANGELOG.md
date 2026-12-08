@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 模型离线缓存、国内弱网优化与 PWA 离线畅玩（HALL-10）
+- **持久化浏览器缓存（Cache Storage）**：新增 `src/vision/modelCache.ts`、`src/vision/modelConfig.ts` 与 `src/vision/modelLoader.ts`，统一缓存 MediaPipe WASM 引导脚本、WASM 二进制与 `hand_landmarker.task` 至 `fruit-dojo-models-v1`，二次刷新直接零拷贝转移至 Worker/主线程秒级初始化（< 1.5s）。
+- **真实字节下载进度与多源回退**：采用 `ReadableStream` 统计真实下载百分比与 MB 进度，展示独立下载进度浮层与失败重试面板（支持重试、一键切换加载源、随时取消回退鼠标模式）；单源超时、停滞或遇到 SPA HTML 200 回退页时自动切换本地自托管 / `npmmirror` / `jsDelivr` / `unpkg` 镜像链。
+- **构建期离线自托管脚本与配置**：新增 `scripts/fetch-models.mjs`（`npm run fetch-models`）同步全套 WASM 与 `hand_landmarker.task` 至 `public/models/` 并生成 SHA-256 `manifest.json`；提供 `.env.example` 与文档 `docs/offline-and-model-hosting.md` 说明环境变量与运行期开关，并在设置弹窗新增加载策略切换与一键清理缓存。
+- **完整 PWA 离线能力**：新增 `public/sw.js`、`src/pwa/registerSw.ts`、矢量 PWA 图标及 `vite.config.ts` 自动预缓存注入插件，离线仍可完整打开应用、鼠标试玩或利用本地模型缓存直接体感游玩。
+
 ### 视觉识别进阶调优（HALL-11）
 - **Web Worker 离屏推理**：新增 `src/vision/handWorker.ts` 与 `src/vision/workerProtocol.ts`，在支持 `OffscreenCanvas` + `ImageBitmap` 的 Chrome / Edge 桌面浏览器中自动将 `HandLandmarker` 移至独立 ES Module Worker 运行（零拷贝转移 `ImageBitmap`），渲染主线程稳守 60 FPS；不支持或异常时自动无感回退主线程模式。
 - **自适应性能降级**：新增 `src/vision/adaptivePerformance.ts`，当连续 2 秒推理耗时 > 28ms 或视觉 FPS < 22 时自动提示并平滑降档采样分辨率（100% → 75% → 60% → 50%）与跳帧步长（1× / 1/2 / 1/3），算力恢复后支持温和回升；诊断面板新增线程模式、渲染帧率、性能档位、采样尺寸与「弱算力模拟」测试按钮。

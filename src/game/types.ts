@@ -12,6 +12,8 @@ export type QualityPreset = 'fast' | 'balanced' | 'hd';
 
 export type MappingMode = 'exact' | 'ergonomic';
 
+export type ModelSourceMode = 'auto' | 'local-only' | 'cdn-first';
+
 export type FruitKind =
   | 'watermelon'
   | 'orange'
@@ -62,6 +64,9 @@ export interface VisionDiagnostics {
   effectiveResolution: string;
   frameSkip: number;
   simulatedSlowdown: boolean;
+  modelSource?: string;
+  modelInitMs?: number;
+  modelFromCache?: boolean;
 }
 
 export interface CalibrationSnapshot {
@@ -94,6 +99,7 @@ export interface UserSettings {
   showSkeleton: boolean;
   showDiagnostics: boolean;
   calibrationCompleted: boolean;
+  modelSourceMode: ModelSourceMode;
 }
 
 export interface AchievementDef {

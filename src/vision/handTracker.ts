@@ -3,6 +3,7 @@ import { QUALITY_PROFILES } from '../config/gameConfig';
 import {
   InferenceThreadMode,
   MappingMode,
+  ModelSourceMode,
   QualityPreset,
   SensitivityLevel,
   TrackedHand,
@@ -14,6 +15,13 @@ import {
   computeScaledDimensions,
 } from './adaptivePerformance';
 import { HandMotionTracker } from './handMotion';
+import { resolveModelLoaderConfig } from './modelConfig';
+import {
+  LoadedVisionAssets,
+  loadVisionAssets,
+  ModelLoadError,
+  ModelLoadProgress,
+} from './modelLoader';
 import {
   RawHandDetection,
   supportsOffscreenWorkerInference,
@@ -21,18 +29,9 @@ import {
   WorkerResponse,
 } from './workerProtocol';
 
-const WASM_CDN_URLS = [
-  'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm',
-  'https://unpkg.com/@mediapipe/tasks-vision@0.10.35/wasm',
-];
-
-const MODEL_CDN_URLS = [
-  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
-];
-
-const WORKER_INIT_TIMEOUT_MS = 30000;
-const WORKER_FIRST_FRAME_WATCHDOG_MS = 12000;
-const WORKER_FRAME_WATCHDOG_MS = 3000;
+const WORKER_INIT_TIMEOUT_MS = 20_000;
+const WORKER_FIRST_FRAME_WATCHDOG_MS = 12_000;
+const WORKER_FRAME_WATCHDOG_MS = 3_000;
 const SIMULATED_SLOW_DELAY_MS = 34;
 
 export type TrackerStatus = 'idle' | 'loading' | 'ready' | 'error';
@@ -40,14 +39,16 @@ export type TrackerStatus = 'idle' | 'loading' | 'ready' | 'error';
 export interface HandTrackerCallbacks {
   onStatusChange?: (status: TrackerStatus, msg: string) => void;
   onPerformanceChange?: (decision: AdaptiveDecision) => void;
+  onModelProgress?: (progress: ModelLoadProgress) => void;
 }
 
 /**
  * 生产级浏览器本地双手体感追踪器（MediaPipe HandLandmarker）
- * 1. 支持 OffscreenCanvas + ImageBitmap 的浏览器自动启用 Web Worker 离屏推理，主线程稳守 60 FPS
- * 2. 不支持或 Worker 初始化异常时无感回退主线程模式，零阻断
- * 3. 自适应性能降级：连续 2s 推理 > 28ms 或 FPS < 22 时平滑降档采样分辨率与跳帧步长
- * 4. 像素级 cover 对齐 + 逐指弯曲握拳识别 + 1€ Filter + 95ms 运动模糊惯性预测补帧
+ * 1. 模型与 WASM 持久化缓存（Cache Storage）+ 真实字节进度条 + 本地自托管/国内镜像自动回退
+ * 2. 支持 OffscreenCanvas + ImageBitmap 的浏览器自动启用 Web Worker 离屏推理，主线程稳守 60 FPS
+ * 3. 不支持或 Worker 初始化异常时无感回退主线程模式，零阻断
+ * 4. 自适应性能降级：连续 2s 推理 > 28ms 或 FPS < 22 时平滑降档采样分辨率与跳帧步长
+ * 5. 像素级 cover 对齐 + 逐指弯曲握拳识别 + 1€ Filter + 95ms 运动模糊惯性预测补帧
  */
 export class HandTracker {
   private video: HTMLVideoElement;
@@ -64,6 +65,12 @@ export class HandTracker {
   private statusMessage = '';
   private delegate: 'GPU' | 'CPU' | 'none' = 'none';
   private inferenceMode: InferenceThreadMode = 'none';
+
+  private modelSourceMode: ModelSourceMode = 'auto';
+  private modelSourceLabel = '--';
+  private modelInitMs = 0;
+  private modelFromCache = false;
+  private loadAbortController: AbortController | null = null;
 
   private lastVideoTime = -1;
   private lastMainTimestampMs = 0;
@@ -104,6 +111,7 @@ export class HandTracker {
 
   private onStatusChange?: (status: TrackerStatus, msg: string) => void;
   private onPerformanceChange?: (decision: AdaptiveDecision) => void;
+  private onModelProgress?: (progress: ModelLoadProgress) => void;
 
   constructor(
     video: HTMLVideoElement,
@@ -115,6 +123,7 @@ export class HandTracker {
     } else if (callbacksOrStatus) {
       this.onStatusChange = callbacksOrStatus.onStatusChange;
       this.onPerformanceChange = callbacksOrStatus.onPerformanceChange;
+      this.onModelProgress = callbacksOrStatus.onModelProgress;
     }
 
     this.sampleCanvas = document.createElement('canvas');
@@ -162,6 +171,10 @@ export class HandTracker {
     this.motion.setSensitivity(level);
   }
 
+  public setModelSourceMode(mode: ModelSourceMode): void {
+    this.modelSourceMode = mode;
+  }
+
   public setSimulatedSlowdown(enabled: boolean): void {
     this.simulatedSlowdown = enabled;
     if (!enabled) {
@@ -180,6 +193,40 @@ export class HandTracker {
     if (this.status === 'ready') {
       this.stopStreamOnly();
       await this.startCameraStream();
+    }
+  }
+
+  /**
+   * 释放已加载的 Worker 与主线程模型实例（如清理缓存后强制重新加载验证）。
+   */
+  public resetLoadedRuntime(): void {
+    this.disposeWorker();
+    if (this.landmarker) {
+      try {
+        this.landmarker.close();
+      } catch {
+        // ignore close errors
+      }
+      this.landmarker = null;
+    }
+    this.inferenceMode = 'none';
+    this.delegate = 'none';
+    this.modelSourceLabel = '--';
+    this.modelInitMs = 0;
+    this.modelFromCache = false;
+  }
+
+  /**
+   * 取消正在进行的模型下载与初始化，回到鼠标畅玩模式。
+   */
+  public cancelLoading(): void {
+    if (this.loadAbortController) {
+      this.loadAbortController.abort();
+      this.loadAbortController = null;
+    }
+    if (this.status === 'loading') {
+      this.stopStreamOnly();
+      this.setStatus('idle', '鼠标模式 · 点击右下角开启摄像头体感');
     }
   }
 
@@ -224,6 +271,9 @@ export class HandTracker {
       effectiveResolution: this.effectiveResLabel,
       frameSkip: tier.frameSkip,
       simulatedSlowdown: this.simulatedSlowdown,
+      modelSource: this.modelSourceLabel,
+      modelInitMs: this.modelInitMs,
+      modelFromCache: this.modelFromCache,
     };
   }
 
@@ -231,6 +281,15 @@ export class HandTracker {
     this.status = status;
     this.statusMessage = message;
     this.onStatusChange?.(status, message);
+  }
+
+  private emitModelProgress(progress: ModelLoadProgress): void {
+    this.onModelProgress?.(progress);
+    if (progress.phase === 'downloading' || progress.phase === 'cache-check' || progress.phase === 'initializing') {
+      const pctText = `${progress.percent}%`;
+      const sourceShort = progress.fromCache ? '本地缓存' : progress.sourceLabel;
+      this.setStatus('loading', `加载手势模型 ${pctText} · ${sourceShort}`);
+    }
   }
 
   private async startCameraStream(): Promise<void> {
@@ -261,28 +320,83 @@ export class HandTracker {
       return false;
     }
 
+    const abortController = new AbortController();
+    this.loadAbortController = abortController;
+
     try {
       this.setStatus('loading', '正在请求摄像头权限...');
       await this.startCameraStream();
+
+      if (abortController.signal.aborted) {
+        this.stopStreamOnly();
+        this.setStatus('idle', '鼠标模式 · 点击右下角开启摄像头体感');
+        return false;
+      }
 
       this.adaptive.reset();
       this.motion.reset();
       this.workerFallbackTriggered = false;
 
+      const initStartedAt = performance.now();
+
       if (!this.workerReady && !this.landmarker) {
+        const loaderConfig = resolveModelLoaderConfig({
+          userSourceMode: this.modelSourceMode,
+        });
+
         if (supportsOffscreenWorkerInference()) {
-          this.setStatus('loading', '正在启动 Web Worker 离屏手势推理引擎...');
-          const ok = await this.tryInitWorker();
-          if (!ok) {
+          const workerAssets = await loadVisionAssets({
+            variant: 'module',
+            config: loaderConfig,
+            signal: abortController.signal,
+            onProgress: (p) => this.emitModelProgress(p),
+          });
+
+          this.emitModelProgress({
+            phase: 'initializing',
+            percent: 97,
+            loadedBytes: workerAssets.totalBytes,
+            totalBytes: workerAssets.totalBytes,
+            currentAssetLabel: 'Web Worker 离屏引擎',
+            sourceLabel: workerAssets.sourceLabel,
+            fromCache: workerAssets.fromCache,
+            message: '正在初始化 Web Worker 离屏手势推理引擎...',
+          });
+
+          const ok = await this.tryInitWorker(workerAssets);
+          if (ok) {
+            this.modelSourceLabel = workerAssets.sourceLabel;
+            this.modelFromCache = workerAssets.fromCache;
+          } else {
             this.setStatus('loading', '离屏 Worker 不可用，自动回退主线程加载手势模型...');
-            this.landmarker = await this.initMainThreadLandmarker();
+            const mainLoaded = await this.initMainThreadLandmarker(abortController.signal);
+            this.landmarker = mainLoaded.landmarker;
+            this.modelSourceLabel = mainLoaded.sourceLabel;
+            this.modelFromCache = mainLoaded.fromCache;
             this.inferenceMode = 'main';
           }
         } else {
-          this.setStatus('loading', '正在加载 MediaPipe 手势识别模型（主线程兼容模式）...');
-          this.landmarker = await this.initMainThreadLandmarker();
+          const mainLoaded = await this.initMainThreadLandmarker(abortController.signal);
+          this.landmarker = mainLoaded.landmarker;
+          this.modelSourceLabel = mainLoaded.sourceLabel;
+          this.modelFromCache = mainLoaded.fromCache;
           this.inferenceMode = 'main';
         }
+
+        this.modelInitMs = Math.round(performance.now() - initStartedAt);
+        const initSec = (this.modelInitMs / 1000).toFixed(2);
+        this.emitModelProgress({
+          phase: 'ready',
+          percent: 100,
+          loadedBytes: 1,
+          totalBytes: 1,
+          currentAssetLabel: '手势识别模型',
+          sourceLabel: this.modelSourceLabel,
+          fromCache: this.modelFromCache,
+          message: this.modelFromCache
+            ? `命中本地缓存，${initSec}s 极速就绪！`
+            : `模型已就绪并写入离线缓存 (${initSec}s)`,
+        });
       } else if (this.workerReady) {
         this.inferenceMode = 'worker';
       } else if (this.landmarker) {
@@ -300,21 +414,59 @@ export class HandTracker {
       this.workerInFlight = false;
 
       const modeBadge = this.inferenceMode === 'worker' ? 'Worker 离屏' : '主线程';
-      this.setStatus('ready', `体感就绪 (${modeBadge}) · 挥手出刀 / 握拳弹飞炸弹`);
+      const cacheBadge = this.modelFromCache ? ' · 缓存秒开' : '';
+      this.setStatus('ready', `体感就绪 (${modeBadge}${cacheBadge}) · 挥手出刀 / 握拳弹飞炸弹`);
       return true;
     } catch (err) {
       this.stopStreamOnly();
+      if (err instanceof Error && err.name === 'AbortError') {
+        this.setStatus('idle', '鼠标模式 · 点击右下角开启摄像头体感');
+        return false;
+      }
+
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Permission') || msg.includes('NotAllowed')) {
+      if (err instanceof ModelLoadError) {
+        const detail = err.failures
+          .slice(-3)
+          .map((f) => `${f.sourceLabel}: ${f.reason}`)
+          .join('；');
+        this.onModelProgress?.({
+          phase: 'error',
+          percent: 0,
+          loadedBytes: 0,
+          totalBytes: 0,
+          currentAssetLabel: '手势识别模型',
+          sourceLabel: '加载失败',
+          fromCache: false,
+          message: msg,
+          errorDetail: detail,
+        });
+        this.setStatus('error', `模型加载失败（可点击重试或继续鼠标畅玩）`);
+      } else if (msg.includes('Permission') || msg.includes('NotAllowed')) {
         this.setStatus('error', '摄像头权限被拒绝，已保持鼠标模式');
       } else {
+        this.onModelProgress?.({
+          phase: 'error',
+          percent: 0,
+          loadedBytes: 0,
+          totalBytes: 0,
+          currentAssetLabel: '手势识别引擎',
+          sourceLabel: '初始化异常',
+          fromCache: false,
+          message: '手势推理引擎初始化失败',
+          errorDetail: msg.slice(0, 140),
+        });
         this.setStatus('error', `体感启动失败（可继续鼠标畅玩）：${msg.slice(0, 60)}`);
       }
       return false;
+    } finally {
+      if (this.loadAbortController === abortController) {
+        this.loadAbortController = null;
+      }
     }
   }
 
-  private tryInitWorker(): Promise<boolean> {
+  private tryInitWorker(assets: LoadedVisionAssets): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const finish = (ok: boolean) => {
@@ -365,12 +517,18 @@ export class HandTracker {
 
         const initReq: WorkerRequest = {
           type: 'init',
-          wasmUrls: WASM_CDN_URLS,
-          modelUrls: MODEL_CDN_URLS,
+          wasmLoaderBuffer: assets.wasmLoaderBuffer,
+          wasmBinaryBuffer: assets.wasmBinaryBuffer,
+          modelBuffer: assets.modelBuffer,
           numHands: 2,
           minConfidence: 0.42,
         };
-        worker.postMessage(initReq);
+        // 零拷贝转移已缓存/已下载的 ArrayBuffer，加速 Worker 初始化
+        worker.postMessage(initReq, [
+          assets.wasmLoaderBuffer,
+          assets.wasmBinaryBuffer,
+          assets.modelBuffer,
+        ]);
       } catch {
         finish(false);
       }
@@ -408,7 +566,10 @@ export class HandTracker {
     this.disposeWorker();
     try {
       if (!this.landmarker) {
-        this.landmarker = await this.initMainThreadLandmarker();
+        const loaded = await this.initMainThreadLandmarker();
+        this.landmarker = loaded.landmarker;
+        this.modelSourceLabel = loaded.sourceLabel;
+        this.modelFromCache = loaded.fromCache;
       }
       this.inferenceMode = 'main';
       this.setStatus('ready', '离屏 Worker 异常，已无感切换至主线程推理');
@@ -431,28 +592,39 @@ export class HandTracker {
     this.workerInFlight = false;
   }
 
-  private async initMainThreadLandmarker(): Promise<HandLandmarker> {
-    let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
+  private async initMainThreadLandmarker(
+    signal?: AbortSignal,
+  ): Promise<{ landmarker: HandLandmarker; sourceLabel: string; fromCache: boolean }> {
+    const simdSupported = await FilesetResolver.isSimdSupported(false);
+    const variant = simdSupported ? 'simd' : 'nosimd';
+    const loaderConfig = resolveModelLoaderConfig({
+      userSourceMode: this.modelSourceMode,
+    });
+
+    const assets = await loadVisionAssets({
+      variant,
+      config: loaderConfig,
+      signal,
+      onProgress: (p) => this.emitModelProgress(p),
+    });
+
     let lastErr: unknown;
-
-    for (const wasmUrl of WASM_CDN_URLS) {
+    for (const delegate of ['GPU', 'CPU'] as const) {
+      const loaderBlobUrl = URL.createObjectURL(
+        new Blob([assets.wasmLoaderBuffer], { type: 'text/javascript' }),
+      );
+      const wasmBlobUrl = URL.createObjectURL(
+        new Blob([assets.wasmBinaryBuffer], { type: 'application/wasm' }),
+      );
       try {
-        vision = await FilesetResolver.forVisionTasks(wasmUrl);
-        break;
-      } catch (e) {
-        lastErr = e;
-      }
-    }
-    if (!vision) {
-      throw lastErr ?? new Error('无法从 CDN 加载 MediaPipe WASM');
-    }
-
-    for (const modelUrl of MODEL_CDN_URLS) {
-      for (const delegate of ['GPU', 'CPU'] as const) {
-        try {
-          const lm = await HandLandmarker.createFromOptions(vision, {
+        const lm = await HandLandmarker.createFromOptions(
+          {
+            wasmLoaderPath: loaderBlobUrl,
+            wasmBinaryPath: wasmBlobUrl,
+          },
+          {
             baseOptions: {
-              modelAssetPath: modelUrl,
+              modelAssetBuffer: new Uint8Array(assets.modelBuffer.slice(0)),
               delegate,
             },
             runningMode: 'VIDEO',
@@ -460,15 +632,22 @@ export class HandTracker {
             minHandDetectionConfidence: 0.42,
             minHandPresenceConfidence: 0.42,
             minTrackingConfidence: 0.42,
-          });
-          this.delegate = delegate;
-          return lm;
-        } catch (e) {
-          lastErr = e;
-        }
+          },
+        );
+        this.delegate = delegate;
+        return {
+          landmarker: lm,
+          sourceLabel: assets.sourceLabel,
+          fromCache: assets.fromCache,
+        };
+      } catch (e) {
+        lastErr = e;
+      } finally {
+        URL.revokeObjectURL(loaderBlobUrl);
+        URL.revokeObjectURL(wasmBlobUrl);
       }
     }
-    throw lastErr ?? new Error('无法加载手势模型');
+    throw lastErr ?? new Error('无法初始化主线程手势识别引擎');
   }
 
   private stopStreamOnly(): void {
@@ -482,6 +661,7 @@ export class HandTracker {
   }
 
   public stop(): void {
+    this.cancelLoading();
     this.stopStreamOnly();
     this.workerInFlight = false;
     this.fps = 0;

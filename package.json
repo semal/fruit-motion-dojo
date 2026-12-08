@@ -14,7 +14,8 @@
     "test:e2e:report": "playwright show-report",
     "test:all": "npm test && npm run test:e2e",
     "typecheck": "tsc --noEmit",
-    "typecheck:e2e": "tsc -p tsconfig.e2e.json --noEmit"
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json --noEmit",
+    "fetch-models": "node scripts/fetch-models.mjs"
   },
   "dependencies": {
     "@mediapipe/tasks-vision": "^0.10.18"

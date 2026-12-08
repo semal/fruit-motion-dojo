@@ -19,19 +19,24 @@
 ## 开发与验证命令
 
 ```bash
-cd fruit-motion-game
 npm install
 npm run dev              # 本地开发调试 (http://localhost:5173)
-npm test                 # Vitest 单元测试（识别几何 / 滤波 / 存储 / 生成器 / 刀光）
+npm test                 # Vitest 单元测试（识别几何 / 滤波 / 缓存加载 / 游戏逻辑）
 npm run test:e2e         # Playwright E2E（主菜单 / 三模式 / 暂停 / 设置持久化 / 摄像头降级）
 npm run test:all         # 单元测试 + E2E 全量回归
 npm run typecheck        # TypeScript 严格类型检查（应用代码）
 npm run typecheck:e2e    # TypeScript 类型检查（E2E 测试与配置）
-npm run build            # TypeScript 严格检查 + 生产构建 (输出 dist/)
+npm run build            # TypeScript 严格检查 + 生产构建 (输出 dist/ 与自动生成的 sw.js 离线清单)
+npm run fetch-models     # 可选：同步 MediaPipe WASM 与 hand_landmarker.task 至 public/models/ 以支持完全离线自托管
 
 # 首次运行 E2E 前安装浏览器（CI 已自动执行）
 npx playwright install chromium
 ```
 
-> 详细模块架构、识别优化原理与后续发布/迭代指南见 [`docs/architecture-and-roadmap.md`](./docs/architecture-and-roadmap.md)。
+### 离线缓存与自托管回退开关
+- **持久化缓存与进度条**：首次开启体感实时显示真实字节下载进度与自动镜像回退，下载后持久化存入浏览器 `Cache Storage`（`fruit-dojo-models-v1`），二次刷新直接命中缓存秒级初始化。
+- **自托管与环境变量**：复制 `.env.example` 为 `.env.local`，可通过 `VITE_MODEL_SOURCE_MODE`（`auto` / `local-only` / `cdn-first`）、`VITE_MODEL_BASE_URL`、`VITE_WASM_MIRROR_URLS`、`VITE_MODEL_MIRROR_URLS` 定制回退策略；也可在应用内「⚙️ 设置」实时切换或清理缓存。
+- **PWA 离线畅玩**：生产构建内置 Service Worker 预缓存，首次打开后断网仍可完整启动应用并游玩。
+
+> 详细模块架构与路线图见 [`docs/architecture-and-roadmap.md`](./docs/architecture-and-roadmap.md)；离线缓存与自托管部署详情见 [`docs/offline-and-model-hosting.md`](./docs/offline-and-model-hosting.md)。
 > 测试策略与 P0/P1/P2 用例矩阵见 [`docs/test-plan.md`](./docs/test-plan.md)，最近一次测试与验收报告见 [`docs/test-report.md`](./docs/test-report.md)，发布回归检查清单见 [`docs/regression-checklist.md`](./docs/regression-checklist.md)。
