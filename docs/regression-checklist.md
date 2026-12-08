@@ -1,6 +1,6 @@
 # 体感切水果 · 发布回归检查清单
 
-- 适用版本：v1.0.0+
+- 适用版本：v1.0.0 + HALL-11（Worker 离屏推理 / 自适应降级 / 3 秒校准）
 - 维护人：测试专家
 - 对应方案：`docs/test-plan.md`；最近报告：`docs/test-report.md`
 
@@ -9,7 +9,7 @@
 ## A. 每次 PR / 合并前自动门禁
 
 - [ ] `npm ci` 依赖安装成功（lockfile 无漂移）
-- [ ] `npm test` 通过：**96 tests / 0 failed / 0 skipped**
+- [ ] `npm test` 通过：**114 tests / 0 failed / 0 skipped**（10 个文件，含 HALL-11 handMotion / adaptivePerformance / calibration）
 - [ ] `npm run test:e2e` 通过：**26 tests / 0 failed**（Chromium，1 worker）
 - [ ] `npm run typecheck` 通过（应用代码 0 error）
 - [ ] `npm run typecheck:e2e` 通过（E2E/配置 0 error）
@@ -78,6 +78,11 @@
 
 ### C1. 识别链路
 - [ ] 点击「开启摄像头体感」→ 权限弹窗 → 允许后状态变「体感就绪」，按钮「关闭体感」
+- [ ] 状态栏 / 诊断面板显示推理模式：支持环境应为「Worker 离屏」，不支持时自动回退「主线程」
+- [ ] 首次开启摄像头触发 3 秒校准：① 挥手划过测试靶 ② 握拳 0.5s 点亮护盾 ③ 光线/距离绿灯；`Esc` 可随时跳过
+- [ ] 设置中「🎯 3 秒手势校准」可重测；刷新后 `calibrationCompleted` 保持，不重复强制引导
+- [ ] 查看诊断面板：渲染帧率、视觉帧率、性能档位、采样尺寸、跳帧步长均有显示
+- [ ] 勾选「弱算力模拟」后持续数秒：出现自适应降档提示，档位/采样尺寸/跳帧变化；关闭后逐步回升
 - [ ] 挥手刀光跟手，无明显延迟/断裂
 - [ ] 张开手/食指挥砍均能出刀
 - [ ] 紧握拳头：金色护盾出现，靠近炸弹可弹飞并 +2 分
@@ -127,7 +132,8 @@
 
 | ID | 问题 | 当前结论 | 回归计划 |
 | --- | --- | --- | --- |
-| P2-01 | 摄像头就绪时切换画质，若重新取流失败：未捕获 rejection，status 残留 ready | 不阻塞 v1.0.0 发布；属低概率边界 | 下一迭代修复（`handTracker.setQuality` 捕获并降级）+ 补单元/E2E 用例 |
+| P2-01 | 摄像头就绪时切换画质，若重新取流失败：未捕获 rejection，status 残留 ready | 不阻塞当前版本发布；属低概率边界（HALL-11 重构后仍存在） | 下一迭代修复（`handTracker.setQuality` 捕获并降级）+ 补单元/E2E 用例 |
+| P3-03 | Worker 推理成功路径与运行时回退未自动化 | 由 C 组真机覆盖；能力检测已有单测 | 后续用真实 Chrome/Edge + CDN 模型回归 |
 | P3-01 | E2E 测试桥依赖引擎内部字段契约 | 可接受；生产不含测试桥 | 引擎重构时同步更新 `EngineInternals` |
 | P3-02 | 真实摄像头/MediaPipe 未自动化 | 由 C 组人工覆盖 | 后续引入 landmark 回放夹具 |
 

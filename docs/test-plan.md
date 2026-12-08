@@ -1,6 +1,6 @@
 # 体感切水果 · 测试方案（Test Plan）
 
-适用版本：v1.0.0+ · 维护人：测试专家 · 最近更新：2026-12-08
+适用版本：v1.0.0 + HALL-11（Worker 离屏推理 / 自适应降级 / 3 秒校准） · 维护人：测试专家 · 最近更新：2026-12-09
 
 ## 1. 目标与范围
 
@@ -26,7 +26,7 @@
 
 | 层级 | 工具 | 覆盖对象 | 命令 | 准出标准 |
 | --- | --- | --- | --- | --- |
-| 单元/集成（Node） | Vitest 2.1 | 纯函数、状态机、存储、生成器、HandTracker 内部槽位/诊断 | `npm test` | 全部通过；新增/修改逻辑必须有对应用例 |
+| 单元/集成（Node） | Vitest 2.1 | 纯函数、状态机、存储、生成器、HandMotionTracker 槽位/预测、HandTracker 主线程集成与光照诊断、自适应降档、校准流程 | `npm test` | 全部通过；新增/修改逻辑必须有对应用例 |
 | 浏览器 E2E | Playwright 1.65（Chromium） | 真实 DOM、Canvas 指针输入、键盘、localStorage、刷新持久化、摄像头 mock | `npm run test:e2e` | P0/P1 全绿；任何 `console.error` / `pageerror` 视为失败 |
 | 类型/构建 | `tsc` + Vite | 应用与 E2E 测试代码 | `npm run typecheck` / `npm run typecheck:e2e` / `npm run build` | 零类型错误，生产构建成功 |
 | 人工回归 | 真机摄像头 | MediaPipe 识别链路、光线/距离提示、双手/握拳体感 | 见 `docs/regression-checklist.md` | 发布前人工勾选 |
@@ -48,6 +48,7 @@
   - 档案：`fruit_dojo_profile_v1`
   - 旧版最高分迁移：`fruit_dojo_best_classic` / `fruit_dojo_best_zen`
 - **摄像头 mock**：通过 `page.addInitScript` 覆写 `navigator.mediaDevices.getUserMedia`，分别构造 `NotAllowedError`、`NotFoundError` 与 `mediaDevices === undefined`。
+- **HALL-11 新增测试资产**：`handMotion.test.ts`（纯补帧/槽位管线）、`adaptivePerformance.test.ts`（自适应降档、跳帧、Worker 能力检测）、`calibration.test.ts`（3 秒校准三阶段）。原 `handTracker.test.ts` 已适配新契约：主线程模式集成走 `inferenceMode='main'`，槽位与预测边界直接针对 `HandMotionTracker`，弱光/距离诊断仍走 `HandTracker`。
 
 ## 4. 优先级定义
 
@@ -135,21 +136,26 @@
 | CAM-02 | P1 | mock `navigator.mediaDevices=undefined` | 点击开启摄像头 | 提示浏览器不支持摄像头；不崩溃；仍停留主菜单 | 同上 |
 | CAM-03 | P2 | mock `NotFoundError` | 点击开启摄像头 | 通用错误兜底「体感启动失败（可继续鼠标畅玩）」；仍可鼠标玩 | 同上 |
 | CAM-04 | P2 | 摄像头已就绪，切换采样画质时 `getUserMedia` 失败 | 切换画质 | **已知问题**：`setQuality` 拒绝未被捕获，status 仍为 ready、stream 为空；详见测试报告问题清单 P2 | 暂未自动化（待修复后补回归） |
-| CAM-05 | P0 | 真实摄像头 + 网络可用 | 开启摄像头，挥手/握拳 | MediaPipe 加载成功；刀光跟手；握拳弹飞炸弹；无控制台错误 | 人工回归 |
+| CAM-05 | P0 | 真实摄像头 + 网络可用 | 开启摄像头，挥手/握拳 | MediaPipe 加载成功；状态栏显示 Worker 离屏/主线程模式；3 秒校准可完成或跳过；刀光跟手；握拳弹飞炸弹；无控制台错误 | 人工回归 |
+| CAM-06 | P1 | 真实摄像头 + 弱算力/勾选「弱算力模拟」 | 观察自适应降级与诊断面板 | 连续高负载 2s 后降档提示；档位/跳帧/采样尺寸与诊断面板同步；恢复后温和回升 | 人工回归（控制器单测见 VIS-18） |
 
 ### 5.8 识别算法边界（VIS，Vitest）
 
 | ID | 优先级 | 前置条件 | 操作步骤 | 预期结果 | 自动化位置 |
 | --- | --- | --- | --- | --- | --- |
-| VIS-01 | P0 | HandTracker ready，手高速移动 | 连续两帧检测后丢 1 帧（16ms） | 输出 predicted=true 的补帧，方向与速度一致；诊断 predictedHands=1 | `src/vision/__tests__/handTracker.test.ts` |
-| VIS-02 | P0 | 同上 | 丢帧 95ms / 96ms | 95ms 仍补帧；96ms 停止补帧 | 同上 |
+| VIS-01 | P0 | HandTracker 主线程模式（`inferenceMode='main'`），手高速移动 | 连续两帧检测后丢 1 帧（16ms） | 输出 predicted=true 的补帧，方向与速度一致；诊断 predictedHands=1 | `src/vision/__tests__/handTracker.test.ts` |
+| VIS-02 | P0 | `HandMotionTracker`，同灵敏度配置 | 丢帧 95ms / 96ms | 95ms 仍补帧；96ms 停止补帧 | 同上 |
 | VIS-03 | P1 | 手掌静止 | 丢帧 | 不补帧（速度阈值 260px/s 未达到） | 同上 |
 | VIS-04 | P1 | tracker 状态 idle | 调用 detect | 返回空数组 | 同上 |
 | VIS-05 | P0 | 双手相向移动，检测数组顺序互换 | 两帧检测 | hand-0/hand-1 跟随空间近邻，不因数组顺序跳变 | 同上 |
-| VIS-06 | P2 | 双手单帧完全交叉 | 调用槽位分配 | 结果仍是候选的一一映射（不复制、不丢失） | 同上 |
+| VIS-06 | P2 | 双手单帧完全交叉 | 两帧检测 | 输出仍为两个唯一 ID 的一一映射（不复制、不丢失） | 同上 |
 | VIS-07 | P1 | 单手中断 | 450ms 内 / 超时 | 吸附最近活跃槽位 / 回落到 hand-0 | 同上 |
 | VIS-08 | P0 | 亮度采样画布可控 | 30/60/150/240 灰度 | 依次判定 dark / dim / good / overexposed；luma 数值取整正确 | 同上 |
 | VIS-09 | P1 | 手掌比例可控 | 极小/极大 palmScale | too_far / too_close；无手时 none | 同上 |
+| VIS-18 | P1 | `AdaptivePerformanceController` | 连续 2s 推理 >28ms / FPS<22；短尖峰；持续重载；恢复 8s | 平滑降档至 ultra_safe 不越界；短尖峰不降档；跳帧节奏 1×/1/2/1/3 精确；健康后回升；采样尺寸偶数且有下限 | `src/vision/__tests__/adaptivePerformance.test.ts` |
+| VIS-19 | P1 | 3 秒校准引导 | 完成挥手→握拳 0.5s→环境绿灯；弱光场景；任意阶段跳过 | 三阶段顺序推进并完成；弱光不卡死用户；一键跳过立即结束 | `src/vision/__tests__/calibration.test.ts` |
+| VIS-20 | P1 | Worker 能力检测 | 分别缺失 Worker / OffscreenCanvas / createImageBitmap | 仅三者齐备时返回 true，否则安全回退主线程 | `src/vision/__tests__/adaptivePerformance.test.ts` |
+| VIS-21 | P2 | 主线程模式接线 | fake `HandLandmarker` 返回关键点 | `detect()` 正确委托 `HandMotionTracker` 并返回补帧结果 | `src/vision/__tests__/handTracker.test.ts` |
 | VIS-10 | P0 | 多种视频/视口比例 | 计算 cover 矩形 | 16:9、4:3、竖屏、超宽、方形均与 `object-fit: cover` 一致（含负偏移） | `src/vision/__tests__/projection.edge.test.ts` |
 | VIS-11 | P1 | 多分辨率组合 | 映射中心点与镜像 | 中心始终映射视口中心；x(p)+x(1-p)=视口宽 | 同上 |
 | VIS-12 | P1 | 4:3 视频 + 16:9 视口 | 映射 y=0/0.125/0.875/1 | 有效范围 0.125~0.875；越界钳制 0/720 | 同上 |
@@ -205,7 +211,9 @@
 
 ## 8. 未覆盖项与人工验证
 
-- **真实摄像头识别链路**：MediaPipe 模型 CDN 加载、GPU/CPU delegate、实际挥砍手感、弱光/远距离提示、21 点骨骼叠加层视觉效果。
+- **真实摄像头识别链路**：MediaPipe 模型 CDN 加载、GPU/CPU delegate、Web Worker 离屏推理成功路径与运行时回退、实际挥砍手感、弱光/远距离提示、21 点骨骼叠加层视觉效果。
+- **3 秒校准真机交互**：引导浮层动画、挥手/握拳实际识别、Esc 跳过、设置中重测与 `calibrationCompleted` 持久化。
+- **自适应降级真机表现**：弱算力模拟下的实际帧率/清晰度变化与恢复回升。
 - **跨浏览器**：Firefox / Safari（`getUserMedia`、AudioContext、Canvas 行为差异）；当前仅 Chromium。
 - **移动端触控**：Canvas pointer 事件在 iOS Safari 的兼容性、竖屏布局。
 - **音频**：实际音量/音色/静音行为（无自动化听觉断言）。

@@ -1,19 +1,19 @@
 # 体感切水果 · 测试与验收报告
 
-- 报告版本：v1.0（首份完整测试报告）
-- 日期：2026-12-08
-- 被测版本：v1.0.0（基线提交 `e83c0d9`）
-- 交付分支：`agent/agent/9d1b1c6b3736`（测试套件提交 `1c25343`）
+- 报告版本：v1.1（HALL-11 同步适配后）
+- 日期：2026-12-09
+- 被测版本：v1.0.0 + HALL-11 Unreleased（`main` 基线提交 `b9366bd`）
+- 交付分支：`agent/agent/9d1b1c6b3736`（测试套件提交 `96217b3`；HALL-11 同步适配提交见分支头）
 - 测试执行人：测试专家（Multica Agent）
 
 ## 1. 结论
 
-**有风险可放行（P0/P1 全部通过，附 1 项 P2 已知问题与 1 项流程风险）。**
+**有风险可放行（P0/P1 全部通过，附 1 项 P2 已知问题与流程风险）。**
 
-- 本次新增 86 个单元测试（累计 96 个）与 26 个 Playwright E2E 用例，全部实际执行通过；覆盖三模式开局/结算闭环、暂停与切屏自动暂停、鼠标挥砍/连击/炸弹/护盾/石榴、设置持久化、战绩成就存档、摄像头权限拒绝与无设备降级、识别算法四类边界。
+- 分支已 rebase 到最新 `origin/main`（`b9366bd`，含 HALL-11 Web Worker 离屏推理 / 自适应降级 / 3 秒校准）。**114 个单元测试（10 个文件）与 26 个 Playwright E2E 用例全部实际执行通过**；覆盖三模式开局/结算闭环、暂停与切屏自动暂停、鼠标挥砍/连击/炸弹/护盾/石榴、设置持久化、战绩成就存档、摄像头权限拒绝与无设备降级、识别算法边界、自适应性能与校准流程。
 - 所有 E2E 用例启用全局错误夹具，运行期间**零 `pageerror`、零 `console.error`**。
-- `typecheck`、`typecheck:e2e`、生产构建全部通过；生产包体与基线一致（203.11 kB，gzip 62.92 kB），测试桥未进入生产产物。
-- 遗留 P2：摄像头**已就绪**时切换采样画质，若重新申请视频流失败，`setQuality` 的 Promise rejection 未被捕获，且 tracker 状态停留在 `ready` 而实际无流。属既有边界问题，不影响正常画质切换与本次验收主流程；建议下一迭代修复并补回归（详见 §4）。
+- `typecheck`、`typecheck:e2e`、生产构建全部通过；生产包不含测试桥（`grep -rl "__fruitDojo" dist` 无命中）。
+- 遗留 P2：摄像头**已就绪**时切换采样画质，若重新申请视频流失败，`setQuality` 的 Promise rejection 未被捕获，且 tracker 状态停留在 `ready` 而实际无流。属既有边界问题（HALL-11 重构后代码路径仍存在），不影响正常画质切换与本次验收主流程；建议下一迭代修复并补回归（详见 §4）。
 
 ## 2. 测试范围与环境
 
@@ -24,6 +24,7 @@
 | 功能 | 主菜单、经典/街机/禅意三模式、暂停/继续、结算/重开/返回、鼠标切割与计分、连击、炸弹、握拳护盾（规则层）、狂暴石榴、设置面板、战绩与成就、本地存档 |
 | 异常 | 摄像头权限拒绝、无 `mediaDevices`、无可用设备、设置/档案 JSON 损坏、localStorage 配额异常、非法成就类型、超大幅单帧跳变 |
 | 识别算法 | 95ms 丢帧桥接、高速跳变、双手交叉槽位分配、单手中断重捕获、弱光/距离诊断阈值、多分辨率投影与镜像、握拳迟滞、1€ 滤波 |
+| HALL-11 | `HandMotionTracker` 主/Worker 共用补帧管线、自适应降档/回升/跳帧、Worker 能力检测、3 秒校准三阶段与跳过；E2E 回归新 UI 下主流程 |
 | 非功能 | 生产构建不含测试桥；E2E 无未捕获控制台错误 |
 
 ### 2.2 环境
@@ -46,7 +47,7 @@
 | `e2e/support/game.ts` | 测试桥封装、菜单点击、逐帧鼠标挥砍、存储读取 |
 | `e2e/support/fixtures.ts` | 全局未捕获错误夹具（console.error / pageerror 即失败） |
 | `e2e/*.spec.ts` | 6 个 E2E 规格文件 |
-| `src/**/__tests__/*.test.ts` | 7 个单元测试文件 |
+| `src/**/__tests__/*.test.ts` | 10 个单元测试文件（含 HALL-11 新增 `handMotion` / `adaptivePerformance` / `calibration`） |
 | `src/game/testBridge.ts` | 仅开发模式 + `?e2e=1` 加载的测试桥（生产构建被 tree-shake） |
 
 ## 3. 执行记录
@@ -56,11 +57,11 @@
 | # | 命令 | 结果 | 统计 |
 | --- | --- | --- | --- |
 | 1 | `npm install` | 成功 | 依赖安装完成 |
-| 2 | `npm test` | **通过** | 7 个文件 / **96 tests passed** / 0 failed / 0 skipped，约 0.46s |
-| 3 | `npm run test:e2e` | **通过** | 6 个文件 / **26 tests passed** / 0 failed / 0 skipped，约 40.3s |
+| 2 | `npm test` | **通过** | 10 个文件 / **114 tests passed** / 0 failed / 0 skipped，约 0.56s |
+| 3 | `npm run test:e2e` | **通过** | 6 个文件 / **26 tests passed** / 0 failed / 0 skipped，约 33.7s |
 | 4 | `npm run typecheck` | 通过 | `tsc --noEmit`，0 error |
 | 5 | `npm run typecheck:e2e` | 通过 | `tsc -p tsconfig.e2e.json --noEmit`，0 error |
-| 6 | `npm run build` | 通过 | `dist/assets/index-dstBTgMA.js` 203.11 kB（gzip 62.92 kB） |
+| 6 | `npm run build` | 通过 | `dist/assets/index-DjfwCKxj.js` 226.55 kB（gzip 70.03 kB）+ `handWorker-BlipLUPt.js` 126.73 kB |
 | 7 | `grep -rl "__fruitDojo" dist` | 无命中 | 测试桥未进入生产产物 |
 
 ### 3.2 单元测试分布
@@ -69,7 +70,10 @@
 | --- | --- | --- |
 | `src/vision/__tests__/projection.test.ts` | 6 | 基线投影/握拳/滤波 |
 | `src/vision/__tests__/projection.edge.test.ts` | 21 | 多分辨率 cover、镜像、钳制、握拳迟滞、1€ 高速跳变 |
-| `src/vision/__tests__/handTracker.test.ts` | 12 | 95ms 补帧、双手交叉槽位、弱光/距离诊断 |
+| `src/vision/__tests__/handTracker.test.ts` | 13 | 主线程模式接线、95ms 补帧、双手交叉槽位、单手中断、弱光/距离诊断 |
+| `src/vision/__tests__/handMotion.test.ts` | 6 | HALL-11 纯函数补帧管线、槽位 ID、重捕获、跳帧桥接 |
+| `src/vision/__tests__/adaptivePerformance.test.ts` | 8 | 自适应降档/回升、跳帧节奏、采样尺寸、Worker 能力检测 |
+| `src/vision/__tests__/calibration.test.ts` | 3 | 3 秒校准三阶段、弱光不卡死、一键跳过 |
 | `src/game/__tests__/gameplay.test.ts` | 4 | 基线碰撞/段位/成就 |
 | `src/game/__tests__/storage.test.ts` | 33 | 设置/档案持久化、损坏回退、迁移、段位、成就去重 |
 | `src/game/__tests__/blade.test.ts` | 12 | 速度阈值、防穿模、轨迹清理、双刀交叉、几何边界 |
@@ -88,9 +92,19 @@
 
 ### 3.4 稳定性
 
-- E2E 全量套件连续执行 **2 次**，均为 26/26 通过（首次 25 用例版本 25/25；加入弹窗暂停用例后 26/26）。
+- E2E 全量套件在 rebase 前后均保持 26/26 通过；rebase 到 HALL-11 `main` 后再次全量执行 26/26 通过。
 - 唯一一次过程性失败：炸弹用例在首轮全量运行时偶发超时。定位为**测试夹具问题**——测试投放的水果在低帧率下受重力下坠，挥砍命中窗口漂移；已在 `testBridge` 中冻结测试场景重力与刷怪后稳定复跑。**非产品缺陷**。
 - 用例间无共享状态：每个 E2E 用例独立 context；单元测试的 `localStorage` 使用内存 stub 并逐例恢复。
+
+### 3.5 HALL-11 同步适配记录
+
+- **rebase**：`agent/agent/9d1b1c6b3736` 已基于 `origin/main` `b9366bd`（HALL-11）重新应用，无冲突。
+- **契约变化**：`HandTracker` 将槽位匹配、1€ 滤波与 95ms 补帧下沉到新模块 `HandMotionTracker`；推理模式显式区分 `worker` / `main`，新增 `InferenceThreadMode`、`calibrationCompleted` 设置与更多诊断字段。
+- **测试适配**：
+  - `handTracker.test.ts` 不再访问 `HandTracker` 私有 `slots/assignSlots`；预测、双手 ID、单手中断与距离阈值改为直接针对 `HandMotionTracker` 公共 API。
+  - 新增一条 `inferenceMode='main'` 的 `HandTracker.detect()` 集成用例，确保主线程模式仍正确委托给 `HandMotionTracker` 并输出补帧；弱光四档阈值仍走 `HandTracker.analyzeLighting()`。
+  - HALL-11 自带的 `handMotion.test.ts`、`adaptivePerformance.test.ts`、`calibration.test.ts` 全部纳入 `npm test`，无跳过。
+- **E2E**：主菜单、三模式、暂停、设置、战绩、摄像头降级 26 条用例在新 UI/新设置字段下零修改通过；生产构建新增 `handWorker` chunk，测试桥仍未进入产物。
 
 ## 4. 问题清单
 
@@ -114,8 +128,8 @@
 - **实际结果**：`HandTracker.setQuality()` 返回的 Promise reject；`tracker.status` 仍为 `'ready'`，内部 `stream` 为 `null`。`GameEngine.applySettings()` 以 `void this.tracker.setQuality(next.quality)` 调用，未捕获该 rejection，浏览器控制台会出现 `Uncaught (in promise)`；此后 `detect()` 因无流返回空手部，但状态栏仍显示体感就绪。
 - **预期结果**：画质切换失败应被捕获，状态降级为 `error`（提示「体感启动失败（可继续鼠标畅玩）」）或自动回退到上一档画质；不产生未捕获异常。
 - **定位**：
-  - `src/vision/handTracker.ts:147-154`（`setQuality` 未 try/catch，`stopStreamOnly()` 后直接 `await startCameraStream()`）
-  - `src/game/engine.ts:150`（`void this.tracker.setQuality(next.quality)`）
+  - `src/vision/handTracker.ts:176-184`（`setQuality` 未 try/catch，`stopStreamOnly()` 后直接 `await startCameraStream()`）
+  - `src/game/engine.ts:187`（`void this.tracker.setQuality(next.quality)`）
 - **实际执行证据**：临时 Vitest 复现用例输出 `REPRO rejected= true status= ready stream= null`（已删除临时文件，避免将已知缺陷的当前行为固化为断言）。
 - **修复建议**：在 `setQuality` 内捕获 `startCameraStream` 异常并 `setStatus('error', ...)`；或在 `applySettings` 中 `.catch()` 并回退 `quality`。修复后补充回归用例（`setQuality` 失败不抛出、状态为 error、无未捕获 rejection）。
 - **影响评估**：仅在摄像头已就绪且重新取流失败的低概率场景触发；正常画质切换与首次开启不受影响。不阻塞本次验收。
@@ -136,6 +150,8 @@
 | 未覆盖项 | 原因 | 风险 | 建议 |
 | --- | --- | --- | --- |
 | 真实摄像头 + MediaPipe 模型识别准确率 | CI/本地无稳定摄像头与网络模型环境 | 中：识别回归无法自动发现 | 发布前按 `docs/regression-checklist.md` 人工回归；后续可引入录制的 landmark 回放夹具 |
+| Web Worker 离屏推理成功路径 / 运行时回退 | 需真实 `OffscreenCanvas` + CDN 模型 + 摄像头 | 中：Worker 链路仅能力检测与纯逻辑单测，未端到端跑通 | 真机 Chrome/Edge 回归；记录 `inferenceMode` 与降级回退 |
+| 自适应降级真机效果、3 秒校准真机交互 | 需摄像头与真实推理耗时 | 中 | 按清单 C 组人工验证档位/校准/持久化 |
 | Firefox / Safari | 当前仅安装 Chromium | 中：`getUserMedia`/AudioContext 差异 | 下一迭代增加 Playwright `webkit`/`firefox` 项目（模型 CDN 需网络） |
 | 移动端触控与竖屏布局 | 未在真机执行 | 中：pointer/touch 兼容性 | 增加移动视口 smoke + 真机手测 |
 | 音频实际输出 | 无法自动断言听感 | 低 | 人工听测音量/静音/音效 |
@@ -148,7 +164,7 @@
 
 | 验收标准 | 结果 | 证据 |
 | --- | --- | --- |
-| P0/P1 核心 E2E 用例与扩展单元测试可一键运行且全部通过 | **通过** | `npm test` 96/96；`npm run test:e2e` 26/26；`npm run test:all` |
+| P0/P1 核心 E2E 用例与扩展单元测试可一键运行且全部通过 | **通过** | `npm test` 114/114；`npm run test:e2e` 26/26；`npm run test:all` |
 | 覆盖摄像头拒绝权限、页面失焦暂停等关键异常场景，零未捕获 console error | **通过** | `e2e/camera-fallback.spec.ts` 3 例；`e2e/modes.spec.ts` 切屏自动暂停；全局错误夹具 0 命中 |
 | 产出结构化测试报告与回归检查清单 | **通过** | 本报告；`docs/test-plan.md`；`docs/regression-checklist.md` |
 
@@ -159,7 +175,7 @@ cd fruit-motion-game
 npm ci
 npx playwright install chromium
 
-npm test                 # 96 个单元测试
+npm test                 # 114 个单元测试
 npm run test:e2e         # 26 个 E2E 用例
 npm run test:all         # 全量
 npm run typecheck
