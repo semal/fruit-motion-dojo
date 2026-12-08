@@ -96,14 +96,14 @@ export class HandTracker {
   private adaptive = new AdaptivePerformanceController();
 
   // 主线程降采样画布（无需重启摄像头即可平滑降档分辨率）
-  private sampleCanvas: HTMLCanvasElement;
+  private sampleCanvas: HTMLCanvasElement | null;
   private sampleCtx: CanvasRenderingContext2D | null;
   // Worker 离屏降采样画布
   private offscreenSampleCanvas: OffscreenCanvas | null = null;
   private offscreenSampleCtx: OffscreenCanvasRenderingContext2D | null = null;
 
   // 环境亮度采样小画布
-  private lumaCanvas: HTMLCanvasElement;
+  private lumaCanvas: HTMLCanvasElement | null;
   private lumaCtx: CanvasRenderingContext2D | null;
   private lastLumaCheckMs = 0;
   private lightingLuma = 0;
@@ -126,13 +126,15 @@ export class HandTracker {
       this.onModelProgress = callbacksOrStatus.onModelProgress;
     }
 
-    this.sampleCanvas = document.createElement('canvas');
-    this.sampleCtx = this.sampleCanvas.getContext('2d', { willReadFrequently: false });
+    this.sampleCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+    this.sampleCtx = this.sampleCanvas?.getContext('2d', { willReadFrequently: false }) ?? null;
 
-    this.lumaCanvas = document.createElement('canvas');
-    this.lumaCanvas.width = 32;
-    this.lumaCanvas.height = 24;
-    this.lumaCtx = this.lumaCanvas.getContext('2d', { willReadFrequently: true });
+    this.lumaCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+    if (this.lumaCanvas) {
+      this.lumaCanvas.width = 32;
+      this.lumaCanvas.height = 24;
+    }
+    this.lumaCtx = this.lumaCanvas?.getContext('2d', { willReadFrequently: true }) ?? null;
   }
 
   public getStatus(): TrackerStatus {
@@ -186,13 +188,41 @@ export class HandTracker {
     return this.simulatedSlowdown;
   }
 
-  public async setQuality(preset: QualityPreset): Promise<void> {
-    if (this.quality === preset) return;
+  public async setQuality(preset: QualityPreset): Promise<boolean> {
+    if (this.quality === preset) return true;
     this.quality = preset;
     this.adaptive.reset();
-    if (this.status === 'ready') {
-      this.stopStreamOnly();
+    if (this.status !== 'ready') return true;
+
+    this.stopStreamOnly();
+    this.workerInFlight = false;
+    this.lastVideoTime = -1;
+
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('当前浏览器不支持摄像头接口');
+      }
       await this.startCameraStream();
+      return true;
+    } catch (err) {
+      this.stopStreamOnly();
+      this.workerInFlight = false;
+      this.fps = 0;
+      this.inferenceMs = 0;
+      this.effectiveResLabel = '--';
+      this.lightingStatus = 'unknown';
+      this.motion.reset();
+
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Permission') || msg.includes('NotAllowed')) {
+        this.setStatus('error', '切换画质时摄像头权限被拒绝，已保持鼠标模式，可继续鼠标畅玩');
+      } else {
+        this.setStatus(
+          'error',
+          `切换摄像头画质失败（可继续鼠标畅玩或点击重试）：${msg.slice(0, 60)}`,
+        );
+      }
+      return false;
     }
   }
 
@@ -834,7 +864,7 @@ export class HandTracker {
         : `${vw}×${vh}`;
 
     let source: HTMLVideoElement | HTMLCanvasElement = this.video;
-    if (tier.resolutionScale < 0.999 && this.sampleCtx) {
+    if (tier.resolutionScale < 0.999 && this.sampleCanvas && this.sampleCtx) {
       if (this.sampleCanvas.width !== targetW || this.sampleCanvas.height !== targetH) {
         this.sampleCanvas.width = targetW;
         this.sampleCanvas.height = targetH;

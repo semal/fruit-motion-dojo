@@ -6,7 +6,8 @@
 - **持久化浏览器缓存（Cache Storage）**：新增 `src/vision/modelCache.ts`、`src/vision/modelConfig.ts` 与 `src/vision/modelLoader.ts`，统一缓存 MediaPipe WASM 引导脚本、WASM 二进制与 `hand_landmarker.task` 至 `fruit-dojo-models-v1`，二次刷新直接零拷贝转移至 Worker/主线程秒级初始化（< 1.5s）。
 - **真实字节下载进度与多源回退**：采用 `ReadableStream` 统计真实下载百分比与 MB 进度，展示独立下载进度浮层与失败重试面板（支持重试、一键切换加载源、随时取消回退鼠标模式）；单源超时、停滞或遇到 SPA HTML 200 回退页时自动切换本地自托管 / `npmmirror` / `jsDelivr` / `unpkg` 镜像链。
 - **构建期离线自托管脚本与配置**：新增 `scripts/fetch-models.mjs`（`npm run fetch-models`）同步全套 WASM 与 `hand_landmarker.task` 至 `public/models/` 并生成 SHA-256 `manifest.json`；提供 `.env.example` 与文档 `docs/offline-and-model-hosting.md` 说明环境变量与运行期开关，并在设置弹窗新增加载策略切换与一键清理缓存。
-- **完整 PWA 离线能力**：新增 `public/sw.js`、`src/pwa/registerSw.ts`、矢量 PWA 图标及 `vite.config.ts` 自动预缓存注入插件，离线仍可完整打开应用、鼠标试玩或利用本地模型缓存直接体感游玩。
+- **完善 PWA 离线能力**：新增 `public/sw.js`、`src/pwa/registerSw.ts`、矢量 PWA 图标及 `vite.config.ts` 自动预缓存注入插件，离线仍可完整打开应用、鼠标试玩或利用本地模型缓存直接体感游玩。
+- **画质切换取流容错修复（P2-01）**：在 `src/vision/handTracker.ts` 的 `setQuality` 中对重新取流 `getUserMedia` 增加 `try/catch` 容错，失败时优雅降级为 `error` 状态并提示可继续鼠标畅玩，消除未捕获 Promise rejection 与状态栏失真，补充回归单测 `src/vision/__tests__/handTrackerQuality.test.ts`。
 
 ### 视觉识别进阶调优（HALL-11）
 - **Web Worker 离屏推理**：新增 `src/vision/handWorker.ts` 与 `src/vision/workerProtocol.ts`，在支持 `OffscreenCanvas` + `ImageBitmap` 的 Chrome / Edge 桌面浏览器中自动将 `HandLandmarker` 移至独立 ES Module Worker 运行（零拷贝转移 `ImageBitmap`），渲染主线程稳守 60 FPS；不支持或异常时自动无感回退主线程模式。
