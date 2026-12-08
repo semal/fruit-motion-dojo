@@ -1,16 +1,25 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
-import { QUALITY_PROFILES, SENSITIVITY_PROFILES } from '../config/gameConfig';
+import { QUALITY_PROFILES } from '../config/gameConfig';
 import {
-  HandGestureMode,
+  InferenceThreadMode,
   MappingMode,
-  NormalizedPoint,
   QualityPreset,
   SensitivityLevel,
   TrackedHand,
   VisionDiagnostics,
 } from '../game/types';
-import { Point2DFilter } from './oneEuroFilter';
-import { analyzeHandPose, mapVideoPointToViewport } from './projection';
+import {
+  AdaptiveDecision,
+  AdaptivePerformanceController,
+  computeScaledDimensions,
+} from './adaptivePerformance';
+import { HandMotionTracker } from './handMotion';
+import {
+  RawHandDetection,
+  supportsOffscreenWorkerInference,
+  WorkerRequest,
+  WorkerResponse,
+} from './workerProtocol';
 
 const WASM_CDN_URLS = [
   'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm',
@@ -21,52 +30,70 @@ const MODEL_CDN_URLS = [
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
 ];
 
+const WORKER_INIT_TIMEOUT_MS = 30000;
+const WORKER_FIRST_FRAME_WATCHDOG_MS = 12000;
+const WORKER_FRAME_WATCHDOG_MS = 3000;
+const SIMULATED_SLOW_DELAY_MS = 34;
+
 export type TrackerStatus = 'idle' | 'loading' | 'ready' | 'error';
 
-interface HandSlot {
-  id: string;
-  filter: Point2DFilter;
-  lastRawPalmX: number; // mirrored normalized for slot matching
-  lastRawPalmY: number;
-  lastPx: number;
-  lastPy: number;
-  vx: number; // viewport px/s
-  vy: number; // viewport px/s
-  lastDetectedMs: number;
-  lastUpdateMs: number;
-  gesture: HandGestureMode;
-  confidence: number;
-  palmScale: number;
+export interface HandTrackerCallbacks {
+  onStatusChange?: (status: TrackerStatus, msg: string) => void;
+  onPerformanceChange?: (decision: AdaptiveDecision) => void;
 }
-
-const MAX_PREDICTION_BRIDGE_MS = 95; // 运动模糊短时惯性补帧窗口
 
 /**
  * 生产级浏览器本地双手体感追踪器（MediaPipe HandLandmarker）
- * 1. 与 Canvas object-fit: cover 像素级对齐（消除 4:3 视频在宽屏上的偏移）
- * 2. 逐指弯曲度 + 迟滞握拳识别，抗倾斜与远近变化
- * 3. 1€ Filter 自适应平滑 + 95ms 运动模糊惯性预测补帧（高速挥砍不断刀）
- * 4. 实时环境光线亮度、手部距离、推理耗时与 FPS 诊断
+ * 1. 支持 OffscreenCanvas + ImageBitmap 的浏览器自动启用 Web Worker 离屏推理，主线程稳守 60 FPS
+ * 2. 不支持或 Worker 初始化异常时无感回退主线程模式，零阻断
+ * 3. 自适应性能降级：连续 2s 推理 > 28ms 或 FPS < 22 时平滑降档采样分辨率与跳帧步长
+ * 4. 像素级 cover 对齐 + 逐指弯曲握拳识别 + 1€ Filter + 95ms 运动模糊惯性预测补帧
  */
 export class HandTracker {
   private video: HTMLVideoElement;
   private landmarker: HandLandmarker | null = null;
+  private worker: Worker | null = null;
+  private workerReady = false;
+  private workerInFlight = false;
+  private workerFrameSeq = 0;
+  private workerFrameSentMs = 0;
+  private workerFallbackTriggered = false;
+
   private stream: MediaStream | null = null;
   private status: TrackerStatus = 'idle';
   private statusMessage = '';
   private delegate: 'GPU' | 'CPU' | 'none' = 'none';
+  private inferenceMode: InferenceThreadMode = 'none';
 
   private lastVideoTime = -1;
-  private currentHands: TrackedHand[] = [];
+  private lastMainTimestampMs = 0;
+  private lastInferenceResultMs = 0;
+  private lastViewWidth = 1280;
+  private lastViewHeight = 720;
+
   private fps = 0;
   private frameCounter = 0;
+  private visionSampleCount = 0;
   private lastFpsUpdate = 0;
   private inferenceMs = 0;
 
+  private renderFps = 0;
+  private renderFrameCounter = 0;
+  private lastRenderFpsUpdate = 0;
+
   private quality: QualityPreset = 'balanced';
-  private mappingMode: MappingMode = 'exact';
-  private sensitivity: SensitivityLevel = 'medium';
-  private includeSkeleton = false;
+  private simulatedSlowdown = false;
+  private effectiveResLabel = '--';
+
+  private motion = new HandMotionTracker('medium', 'exact');
+  private adaptive = new AdaptivePerformanceController();
+
+  // 主线程降采样画布（无需重启摄像头即可平滑降档分辨率）
+  private sampleCanvas: HTMLCanvasElement;
+  private sampleCtx: CanvasRenderingContext2D | null;
+  // Worker 离屏降采样画布
+  private offscreenSampleCanvas: OffscreenCanvas | null = null;
+  private offscreenSampleCtx: OffscreenCanvasRenderingContext2D | null = null;
 
   // 环境亮度采样小画布
   private lumaCanvas: HTMLCanvasElement;
@@ -74,38 +101,29 @@ export class HandTracker {
   private lastLumaCheckMs = 0;
   private lightingLuma = 0;
   private lightingStatus: VisionDiagnostics['lightingStatus'] = 'unknown';
-  private distanceStatus: VisionDiagnostics['distanceStatus'] = 'none';
 
   private onStatusChange?: (status: TrackerStatus, msg: string) => void;
+  private onPerformanceChange?: (decision: AdaptiveDecision) => void;
 
-  private slots: HandSlot[] = [this.createSlot('hand-0', 0.3), this.createSlot('hand-1', 0.7)];
-
-  constructor(video: HTMLVideoElement, onStatusChange?: (status: TrackerStatus, msg: string) => void) {
+  constructor(
+    video: HTMLVideoElement,
+    callbacksOrStatus?: ((status: TrackerStatus, msg: string) => void) | HandTrackerCallbacks,
+  ) {
     this.video = video;
-    this.onStatusChange = onStatusChange;
+    if (typeof callbacksOrStatus === 'function') {
+      this.onStatusChange = callbacksOrStatus;
+    } else if (callbacksOrStatus) {
+      this.onStatusChange = callbacksOrStatus.onStatusChange;
+      this.onPerformanceChange = callbacksOrStatus.onPerformanceChange;
+    }
+
+    this.sampleCanvas = document.createElement('canvas');
+    this.sampleCtx = this.sampleCanvas.getContext('2d', { willReadFrequently: false });
+
     this.lumaCanvas = document.createElement('canvas');
     this.lumaCanvas.width = 32;
     this.lumaCanvas.height = 24;
     this.lumaCtx = this.lumaCanvas.getContext('2d', { willReadFrequently: true });
-  }
-
-  private createSlot(id: string, initX: number): HandSlot {
-    const prof = SENSITIVITY_PROFILES[this.sensitivity];
-    return {
-      id,
-      filter: new Point2DFilter(prof.filterMinCutoff, prof.filterBeta, 1.0),
-      lastRawPalmX: initX,
-      lastRawPalmY: 0.5,
-      lastPx: 0,
-      lastPy: 0,
-      vx: 0,
-      vy: 0,
-      lastDetectedMs: 0,
-      lastUpdateMs: 0,
-      gesture: 'blade',
-      confidence: 0,
-      palmScale: 0.14,
-    };
   }
 
   public getStatus(): TrackerStatus {
@@ -120,6 +138,10 @@ export class HandTracker {
     return this.video;
   }
 
+  public getInferenceMode(): InferenceThreadMode {
+    return this.inferenceMode;
+  }
+
   public isVideoReady(): boolean {
     return (
       this.stream !== null &&
@@ -129,44 +151,79 @@ export class HandTracker {
   }
 
   public setMappingMode(mode: MappingMode): void {
-    this.mappingMode = mode;
+    this.motion.setMappingMode(mode);
   }
 
   public setIncludeSkeleton(show: boolean): void {
-    this.includeSkeleton = show;
+    this.motion.setIncludeSkeleton(show);
   }
 
   public setSensitivity(level: SensitivityLevel): void {
-    this.sensitivity = level;
-    const prof = SENSITIVITY_PROFILES[level];
-    for (const slot of this.slots) {
-      slot.filter = new Point2DFilter(prof.filterMinCutoff, prof.filterBeta, 1.0);
+    this.motion.setSensitivity(level);
+  }
+
+  public setSimulatedSlowdown(enabled: boolean): void {
+    this.simulatedSlowdown = enabled;
+    if (!enabled) {
+      this.adaptive.reset();
     }
+  }
+
+  public isSimulatedSlowdown(): boolean {
+    return this.simulatedSlowdown;
   }
 
   public async setQuality(preset: QualityPreset): Promise<void> {
     if (this.quality === preset) return;
     this.quality = preset;
+    this.adaptive.reset();
     if (this.status === 'ready') {
       this.stopStreamOnly();
       await this.startCameraStream();
     }
   }
 
+  /**
+   * 由 60 FPS 主渲染循环每帧调用，用于统计真实渲染线程帧率（与视觉推理帧率解耦）
+   */
+  public recordRenderFrame(nowMs: number): void {
+    if (this.lastRenderFpsUpdate === 0) {
+      this.lastRenderFpsUpdate = nowMs;
+      this.renderFrameCounter = 0;
+      return;
+    }
+    this.renderFrameCounter++;
+    const elapsed = nowMs - this.lastRenderFpsUpdate;
+    if (elapsed >= 1000) {
+      this.renderFps = Math.round((this.renderFrameCounter * 1000) / elapsed);
+      this.renderFrameCounter = 0;
+      this.lastRenderFpsUpdate = nowMs;
+    }
+  }
+
   public getDiagnostics(): VisionDiagnostics {
+    const hands = this.motion.getCurrentHands();
     let predictedHands = 0;
-    for (const h of this.currentHands) {
+    for (const h of hands) {
       if (h.predicted) predictedHands++;
     }
+    const tier = this.adaptive.getTier();
     return {
       fps: this.fps,
+      renderFps: this.renderFps,
       inferenceMs: Math.round(this.inferenceMs * 10) / 10,
       lightingLuma: Math.round(this.lightingLuma),
       lightingStatus: this.lightingStatus,
-      distanceStatus: this.distanceStatus,
-      activeHands: this.currentHands.length,
+      distanceStatus: this.motion.getDistanceStatus(),
+      activeHands: hands.length,
       predictedHands,
       delegate: this.delegate,
+      inferenceMode: this.inferenceMode,
+      adaptiveTierLevel: tier.level,
+      adaptiveTierLabel: tier.label,
+      effectiveResolution: this.effectiveResLabel,
+      frameSkip: tier.frameSkip,
+      simulatedSlowdown: this.simulatedSlowdown,
     };
   }
 
@@ -197,7 +254,10 @@ export class HandTracker {
     }
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.setStatus('error', '当前浏览器不支持摄像头（需 Chrome / Edge / Safari 且在 localhost 或 HTTPS 下）');
+      this.setStatus(
+        'error',
+        '当前浏览器不支持摄像头（需 Chrome / Edge / Safari 且在 localhost 或 HTTPS 下）',
+      );
       return false;
     }
 
@@ -205,15 +265,42 @@ export class HandTracker {
       this.setStatus('loading', '正在请求摄像头权限...');
       await this.startCameraStream();
 
-      if (!this.landmarker) {
-        this.setStatus('loading', '正在从 CDN 加载 MediaPipe 手势识别模型...');
-        this.landmarker = await this.initLandmarker();
+      this.adaptive.reset();
+      this.motion.reset();
+      this.workerFallbackTriggered = false;
+
+      if (!this.workerReady && !this.landmarker) {
+        if (supportsOffscreenWorkerInference()) {
+          this.setStatus('loading', '正在启动 Web Worker 离屏手势推理引擎...');
+          const ok = await this.tryInitWorker();
+          if (!ok) {
+            this.setStatus('loading', '离屏 Worker 不可用，自动回退主线程加载手势模型...');
+            this.landmarker = await this.initMainThreadLandmarker();
+            this.inferenceMode = 'main';
+          }
+        } else {
+          this.setStatus('loading', '正在加载 MediaPipe 手势识别模型（主线程兼容模式）...');
+          this.landmarker = await this.initMainThreadLandmarker();
+          this.inferenceMode = 'main';
+        }
+      } else if (this.workerReady) {
+        this.inferenceMode = 'worker';
+      } else if (this.landmarker) {
+        this.inferenceMode = 'main';
       }
 
       this.lastVideoTime = -1;
+      this.lastMainTimestampMs = 0;
+      this.lastInferenceResultMs = 0;
       this.lastFpsUpdate = performance.now();
       this.frameCounter = 0;
-      this.setStatus('ready', '体感就绪 · 挥手出刀 / 握拳弹飞炸弹');
+      this.visionSampleCount = 0;
+      this.inferenceMs = 0;
+      this.fps = 0;
+      this.workerInFlight = false;
+
+      const modeBadge = this.inferenceMode === 'worker' ? 'Worker 离屏' : '主线程';
+      this.setStatus('ready', `体感就绪 (${modeBadge}) · 挥手出刀 / 握拳弹飞炸弹`);
       return true;
     } catch (err) {
       this.stopStreamOnly();
@@ -227,7 +314,124 @@ export class HandTracker {
     }
   }
 
-  private async initLandmarker(): Promise<HandLandmarker> {
+  private tryInitWorker(): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timeoutId);
+        if (!ok) {
+          this.disposeWorker();
+        }
+        resolve(ok);
+      };
+
+      const timeoutId = window.setTimeout(() => {
+        finish(false);
+      }, WORKER_INIT_TIMEOUT_MS);
+
+      try {
+        const worker = new Worker(new URL('./handWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        this.worker = worker;
+
+        worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+          const msg = event.data;
+          if (!settled) {
+            if (msg.type === 'ready') {
+              this.workerReady = true;
+              this.delegate = msg.delegate;
+              this.inferenceMode = 'worker';
+              finish(true);
+              return;
+            }
+            if (msg.type === 'error' && msg.fatal) {
+              finish(false);
+              return;
+            }
+          }
+          this.handleWorkerMessage(msg);
+        };
+
+        worker.onerror = () => {
+          if (!settled) {
+            finish(false);
+          } else {
+            void this.fallbackFromRuntimeWorkerError();
+          }
+        };
+
+        const initReq: WorkerRequest = {
+          type: 'init',
+          wasmUrls: WASM_CDN_URLS,
+          modelUrls: MODEL_CDN_URLS,
+          numHands: 2,
+          minConfidence: 0.42,
+        };
+        worker.postMessage(initReq);
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  private handleWorkerMessage(msg: WorkerResponse): void {
+    if (msg.type === 'result') {
+      this.workerInFlight = false;
+      const nowMs = performance.now();
+      this.recordVisionInference(msg.inferenceMs, nowMs);
+      this.lastInferenceResultMs = nowMs;
+      this.motion.ingestDetections(
+        msg.hands,
+        nowMs,
+        msg.videoWidth,
+        msg.videoHeight,
+        this.lastViewWidth,
+        this.lastViewHeight,
+      );
+      return;
+    }
+
+    if (msg.type === 'error') {
+      this.workerInFlight = false;
+      if (msg.fatal) {
+        void this.fallbackFromRuntimeWorkerError();
+      }
+    }
+  }
+
+  private async fallbackFromRuntimeWorkerError(): Promise<void> {
+    if (this.workerFallbackTriggered || this.status !== 'ready') return;
+    this.workerFallbackTriggered = true;
+    this.disposeWorker();
+    try {
+      if (!this.landmarker) {
+        this.landmarker = await this.initMainThreadLandmarker();
+      }
+      this.inferenceMode = 'main';
+      this.setStatus('ready', '离屏 Worker 异常，已无感切换至主线程推理');
+    } catch {
+      this.setStatus('error', '手势推理中断，请点击重试或使用鼠标继续');
+    }
+  }
+
+  private disposeWorker(): void {
+    if (this.worker) {
+      try {
+        this.worker.postMessage({ type: 'dispose' } satisfies WorkerRequest);
+        this.worker.terminate();
+      } catch {
+        // ignore termination errors
+      }
+      this.worker = null;
+    }
+    this.workerReady = false;
+    this.workerInFlight = false;
+  }
+
+  private async initMainThreadLandmarker(): Promise<HandLandmarker> {
     let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
     let lastErr: unknown;
 
@@ -279,33 +483,30 @@ export class HandTracker {
 
   public stop(): void {
     this.stopStreamOnly();
-    this.currentHands = [];
+    this.workerInFlight = false;
     this.fps = 0;
     this.inferenceMs = 0;
+    this.effectiveResLabel = '--';
     this.lightingStatus = 'unknown';
-    this.distanceStatus = 'none';
-    for (const slot of this.slots) {
-      slot.filter.reset();
-      slot.lastDetectedMs = 0;
-      slot.lastUpdateMs = 0;
-      slot.vx = 0;
-      slot.vy = 0;
-    }
+    this.motion.reset();
+    this.adaptive.reset();
     this.setStatus('idle', '鼠标模式 · 点击右下角开启摄像头体感');
   }
 
   /**
    * 在 60 FPS 游戏主循环中调用：
-   * - 有新视频帧时执行 MediaPipe 推理 + 精确 cover 投影 + 1€ 平滑
-   * - 若因高速挥手模糊丢帧 <= 95ms，使用阻尼惯性预测无缝桥接
+   * - Worker 模式：非阻塞捕获并零拷贝转移 ImageBitmap，主线程稳守 60 FPS
+   * - 主线程模式：按自适应档位降采样与跳帧执行 detectForVideo
+   * - 任何跳帧或高速挥手丢帧 <= 95ms 时自动启用阻尼惯性预测补帧
    */
   public detect(nowMs: number, viewWidth: number, viewHeight: number): TrackedHand[] {
-    if (this.status !== 'ready' || !this.landmarker || !this.isVideoReady()) {
-      this.currentHands = [];
-      return this.currentHands;
+    this.lastViewWidth = viewWidth;
+    this.lastViewHeight = viewHeight;
+
+    if (this.status !== 'ready' || !this.isVideoReady()) {
+      return [];
     }
 
-    // 定期采样环境光线质量
     if (nowMs - this.lastLumaCheckMs > 1200) {
       this.lastLumaCheckMs = nowMs;
       this.analyzeLighting();
@@ -314,11 +515,187 @@ export class HandTracker {
     const vw = this.video.videoWidth;
     const vh = this.video.videoHeight;
 
-    // 同一视频帧不重复跑推理，但可对高速手部做微小帧间插值
+    if (this.inferenceMode === 'worker' && this.worker && this.workerReady) {
+      this.tickWorkerMode(nowMs, vw, vh, viewWidth, viewHeight);
+      return this.motion.getCurrentHands();
+    }
+
+    if (this.inferenceMode === 'main' && this.landmarker) {
+      return this.tickMainMode(nowMs, vw, vh, viewWidth, viewHeight);
+    }
+
+    return [];
+  }
+
+  private tickWorkerMode(
+    nowMs: number,
+    vw: number,
+    vh: number,
+    viewWidth: number,
+    viewHeight: number,
+  ): void {
+    const watchdogMs =
+      this.lastInferenceResultMs === 0 ? WORKER_FIRST_FRAME_WATCHDOG_MS : WORKER_FRAME_WATCHDOG_MS;
+    if (this.workerInFlight && nowMs - this.workerFrameSentMs > watchdogMs) {
+      this.workerInFlight = false;
+    }
+
+    const hasNewVideoFrame = this.video.currentTime !== this.lastVideoTime;
+    if (hasNewVideoFrame) {
+      this.lastVideoTime = this.video.currentTime;
+      const shouldDispatch = !this.workerInFlight && this.adaptive.shouldProcessFrame();
+      if (shouldDispatch) {
+        this.dispatchFrameToWorker(nowMs, vw, vh);
+      }
+    }
+
+    // 当自适应跳帧或 Worker 异步间隙超过 42ms 时，使用 95ms 惯性预测平滑桥接
+    if (this.lastInferenceResultMs > 0 && nowMs - this.lastInferenceResultMs > 42) {
+      this.motion.predictDuringGap(nowMs, viewWidth, viewHeight, 42);
+    }
+  }
+
+  private dispatchFrameToWorker(nowMs: number, vw: number, vh: number): void {
+    const worker = this.worker;
+    if (!worker) return;
+
+    const tier = this.adaptive.getTier();
+    const { width: targetW, height: targetH } = computeScaledDimensions(vw, vh, tier.resolutionScale);
+    this.effectiveResLabel =
+      tier.resolutionScale < 0.999
+        ? `${targetW}×${targetH} (${Math.round(tier.resolutionScale * 100)}%)`
+        : `${vw}×${vh}`;
+
+    this.workerInFlight = true;
+    this.workerFrameSentMs = nowMs;
+    const frameId = ++this.workerFrameSeq;
+
+    void this.captureBitmap(vw, vh, targetW, targetH)
+      .then((bitmap) => {
+        if (!bitmap || !this.worker || this.worker !== worker || this.status !== 'ready') {
+          bitmap?.close();
+          this.workerInFlight = false;
+          return;
+        }
+        const req: WorkerRequest = {
+          type: 'frame',
+          frameId,
+          timestampMs: nowMs,
+          bitmap,
+          videoWidth: vw,
+          videoHeight: vh,
+          simulatedDelayMs: this.simulatedSlowdown ? SIMULATED_SLOW_DELAY_MS : 0,
+        };
+        worker.postMessage(req, [bitmap]);
+      })
+      .catch(() => {
+        this.workerInFlight = false;
+      });
+  }
+
+  private async captureBitmap(
+    vw: number,
+    vh: number,
+    targetW: number,
+    targetH: number,
+  ): Promise<ImageBitmap | null> {
+    if (!this.isVideoReady()) return null;
+
+    if (targetW === vw && targetH === vh) {
+      return createImageBitmap(this.video);
+    }
+
+    // 优先使用 OffscreenCanvas 离屏降采样，兼容所有支持 OffscreenCanvas 的桌面浏览器
+    if (typeof OffscreenCanvas !== 'undefined') {
+      if (
+        !this.offscreenSampleCanvas ||
+        this.offscreenSampleCanvas.width !== targetW ||
+        this.offscreenSampleCanvas.height !== targetH
+      ) {
+        this.offscreenSampleCanvas = new OffscreenCanvas(targetW, targetH);
+        this.offscreenSampleCtx = this.offscreenSampleCanvas.getContext('2d');
+      }
+      if (this.offscreenSampleCtx) {
+        this.offscreenSampleCtx.drawImage(this.video, 0, 0, targetW, targetH);
+        return this.offscreenSampleCanvas.transferToImageBitmap();
+      }
+    }
+
+    return createImageBitmap(this.video, {
+      resizeWidth: targetW,
+      resizeHeight: targetH,
+      resizeQuality: 'low',
+    });
+  }
+
+  private tickMainMode(
+    nowMs: number,
+    vw: number,
+    vh: number,
+    viewWidth: number,
+    viewHeight: number,
+  ): TrackedHand[] {
+    if (!this.landmarker) return [];
+
     if (this.video.currentTime === this.lastVideoTime) {
-      return this.currentHands;
+      return this.motion.getCurrentHands();
     }
     this.lastVideoTime = this.video.currentTime;
+
+    if (!this.adaptive.shouldProcessFrame()) {
+      return this.motion.predictDuringGap(nowMs, viewWidth, viewHeight, 32).hands;
+    }
+
+    const tier = this.adaptive.getTier();
+    const { width: targetW, height: targetH } = computeScaledDimensions(vw, vh, tier.resolutionScale);
+    this.effectiveResLabel =
+      tier.resolutionScale < 0.999
+        ? `${targetW}×${targetH} (${Math.round(tier.resolutionScale * 100)}%)`
+        : `${vw}×${vh}`;
+
+    let source: HTMLVideoElement | HTMLCanvasElement = this.video;
+    if (tier.resolutionScale < 0.999 && this.sampleCtx) {
+      if (this.sampleCanvas.width !== targetW || this.sampleCanvas.height !== targetH) {
+        this.sampleCanvas.width = targetW;
+        this.sampleCanvas.height = targetH;
+      }
+      this.sampleCtx.drawImage(this.video, 0, 0, targetW, targetH);
+      source = this.sampleCanvas;
+    }
+
+    const safeTs = Math.max(this.lastMainTimestampMs + 1, Math.round(nowMs));
+    this.lastMainTimestampMs = safeTs;
+
+    const t0 = performance.now();
+    const result = this.landmarker.detectForVideo(source, safeTs);
+    if (this.simulatedSlowdown) {
+      const end = performance.now() + SIMULATED_SLOW_DELAY_MS;
+      while (performance.now() < end) {
+        // weak-compute simulation only
+      }
+    }
+    const dtInf = performance.now() - t0;
+
+    this.recordVisionInference(dtInf, nowMs);
+    this.lastInferenceResultMs = nowMs;
+
+    const rawLandmarks = result.landmarks ?? [];
+    const detections: RawHandDetection[] = rawLandmarks.map((lms, idx) => ({
+      landmarks: lms,
+      score: result.handedness?.[idx]?.[0]?.score ?? 0.9,
+    }));
+
+    return this.motion.ingestDetections(detections, nowMs, vw, vh, viewWidth, viewHeight).hands;
+  }
+
+  private recordVisionInference(dtInfMs: number, nowMs: number): void {
+    this.visionSampleCount++;
+    // 首帧通常包含 WebGL Shader 首次编译耗时，跳过首帧冷启动尖峰，避免污染稳态耗时与误降档
+    if (this.visionSampleCount === 1 && dtInfMs > 180) {
+      this.lastFpsUpdate = nowMs;
+      this.frameCounter = 0;
+      return;
+    }
 
     this.frameCounter++;
     if (nowMs - this.lastFpsUpdate >= 1000) {
@@ -327,127 +704,16 @@ export class HandTracker {
       this.lastFpsUpdate = nowMs;
     }
 
-    const t0 = performance.now();
-    const result = this.landmarker.detectForVideo(this.video, nowMs);
-    const dtInf = performance.now() - t0;
-    this.inferenceMs = this.inferenceMs === 0 ? dtInf : this.inferenceMs * 0.8 + dtInf * 0.2;
+    this.inferenceMs = this.inferenceMs === 0 ? dtInfMs : this.inferenceMs * 0.78 + dtInfMs * 0.22;
 
-    const rawLandmarks = result.landmarks ?? [];
-    const matchedSlotIds = new Set<string>();
-    const output: TrackedHand[] = [];
-    const nowSec = nowMs / 1000;
-
-    if (rawLandmarks.length > 0) {
-      const candidates = rawLandmarks.map((lms, idx) => {
-        const mirroredPalmX = 1 - (lms[0].x + lms[9].x) * 0.5;
-        const palmY = (lms[0].y + lms[9].y) * 0.5;
-        const confidence = result.handedness?.[idx]?.[0]?.score ?? 0.9;
-        return { lms, mirroredPalmX, palmY, confidence };
-      });
-
-      const assignments = this.assignSlots(candidates, nowMs);
-
-      for (const { slot, candidate } of assignments) {
-        matchedSlotIds.add(slot.id);
-        const pose = analyzeHandPose(candidate.lms, slot.gesture);
-        slot.gesture = pose.gesture;
-        slot.palmScale = pose.palmScale;
-        slot.confidence = candidate.confidence;
-        slot.lastRawPalmX = candidate.mirroredPalmX;
-        slot.lastRawPalmY = candidate.palmY;
-
-        const projected = mapVideoPointToViewport(
-          pose.anchorX,
-          pose.anchorY,
-          vw,
-          vh,
-          viewWidth,
-          viewHeight,
-          this.mappingMode,
-        );
-
-        const gapMs = nowMs - slot.lastDetectedMs;
-        if (gapMs > 260 || slot.lastDetectedMs === 0) {
-          slot.filter.reset();
-          slot.vx = 0;
-          slot.vy = 0;
-        }
-
-        const smoothed = slot.filter.filter(projected.x, projected.y, nowSec);
-
-        if (slot.lastUpdateMs > 0 && gapMs <= 260) {
-          const dtSec = Math.max(0.008, (nowMs - slot.lastUpdateMs) / 1000);
-          const instVx = (smoothed.x - slot.lastPx) / dtSec;
-          const instVy = (smoothed.y - slot.lastPy) / dtSec;
-          slot.vx = slot.vx * 0.35 + instVx * 0.65;
-          slot.vy = slot.vy * 0.35 + instVy * 0.65;
-        }
-
-        slot.lastPx = smoothed.x;
-        slot.lastPy = smoothed.y;
-        slot.lastDetectedMs = nowMs;
-        slot.lastUpdateMs = nowMs;
-
-        let skeleton: NormalizedPoint[] | undefined;
-        if (this.includeSkeleton) {
-          skeleton = candidate.lms.map((pt) =>
-            mapVideoPointToViewport(pt.x, pt.y, vw, vh, viewWidth, viewHeight, this.mappingMode),
-          );
-        }
-
-        output.push({
-          id: slot.id,
-          x: smoothed.x,
-          y: smoothed.y,
-          gesture: slot.gesture,
-          confidence: slot.confidence,
-          palmRadiusNorm: slot.palmScale,
-          predicted: false,
-          skeleton,
-        });
-      }
+    const decision = this.adaptive.update({
+      nowMs,
+      inferenceMs: this.inferenceMs,
+      fps: this.fps,
+    });
+    if (decision.changed) {
+      this.onPerformanceChange?.(decision);
     }
-
-    // 运动模糊短时惯性预测：如果某只高速挥动的手刚丢帧 <= 95ms，平滑外推避免断刀
-    for (const slot of this.slots) {
-      if (matchedSlotIds.has(slot.id)) continue;
-      if (slot.lastDetectedMs === 0) continue;
-
-      const lostMs = nowMs - slot.lastDetectedMs;
-      const speed = Math.hypot(slot.vx, slot.vy);
-      if (lostMs <= MAX_PREDICTION_BRIDGE_MS && speed >= 260 && slot.gesture === 'blade') {
-        const dtSec = Math.min(0.04, (nowMs - slot.lastUpdateMs) / 1000);
-        const damping = 0.78;
-        slot.vx *= damping;
-        slot.vy *= damping;
-        slot.lastPx = Math.min(viewWidth, Math.max(0, slot.lastPx + slot.vx * dtSec));
-        slot.lastPy = Math.min(viewHeight, Math.max(0, slot.lastPy + slot.vy * dtSec));
-        slot.lastUpdateMs = nowMs;
-
-        output.push({
-          id: slot.id,
-          x: slot.lastPx,
-          y: slot.lastPy,
-          gesture: slot.gesture,
-          confidence: slot.confidence * 0.7,
-          palmRadiusNorm: slot.palmScale,
-          predicted: true,
-        });
-      }
-    }
-
-    // 更新手部距离诊断
-    if (output.length === 0) {
-      this.distanceStatus = 'none';
-    } else {
-      const avgPalm = output.reduce((acc, h) => acc + h.palmRadiusNorm, 0) / output.length;
-      if (avgPalm < 0.065) this.distanceStatus = 'too_far';
-      else if (avgPalm > 0.34) this.distanceStatus = 'too_close';
-      else this.distanceStatus = 'ok';
-    }
-
-    this.currentHands = output;
-    return this.currentHands;
   }
 
   private analyzeLighting(): void {
@@ -468,48 +734,5 @@ export class HandTracker {
     } catch {
       // ignore canvas read errors
     }
-  }
-
-  private assignSlots<T extends { mirroredPalmX: number; palmY: number }>(
-    candidates: T[],
-    nowMs: number,
-  ): Array<{ slot: HandSlot; candidate: T }> {
-    if (candidates.length === 1) {
-      const c = candidates[0];
-      const activeSlots = this.slots.filter((s) => nowMs - s.lastDetectedMs < 450);
-      if (activeSlots.length > 0) {
-        let best = activeSlots[0];
-        let bestDist = Infinity;
-        for (const s of activeSlots) {
-          const d = Math.hypot(s.lastRawPalmX - c.mirroredPalmX, s.lastRawPalmY - c.palmY);
-          if (d < bestDist) {
-            bestDist = d;
-            best = s;
-          }
-        }
-        return [{ slot: best, candidate: c }];
-      }
-      return [{ slot: this.slots[0], candidate: c }];
-    }
-
-    const [c0, c1] = candidates;
-    const [s0, s1] = this.slots;
-    const dDirect =
-      Math.hypot(s0.lastRawPalmX - c0.mirroredPalmX, s0.lastRawPalmY - c0.palmY) +
-      Math.hypot(s1.lastRawPalmX - c1.mirroredPalmX, s1.lastRawPalmY - c1.palmY);
-    const dSwap =
-      Math.hypot(s0.lastRawPalmX - c1.mirroredPalmX, s0.lastRawPalmY - c1.palmY) +
-      Math.hypot(s1.lastRawPalmX - c0.mirroredPalmX, s1.lastRawPalmY - c0.palmY);
-
-    if (dDirect <= dSwap) {
-      return [
-        { slot: s0, candidate: c0 },
-        { slot: s1, candidate: c1 },
-      ];
-    }
-    return [
-      { slot: s0, candidate: c1 },
-      { slot: s1, candidate: c0 },
-    ];
   }
 }

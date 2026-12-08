@@ -5,6 +5,7 @@ import { drawFruitArt, drawSlicedFruitHalf } from './fruits';
 import {
   BgMode,
   BladeSkinId,
+  CalibrationSnapshot,
   FloatingText,
   FruitEntity,
   GameMode,
@@ -57,6 +58,7 @@ export interface RenderContextData {
   bladeTracks: BladeTrackState[];
   hands: TrackedHand[];
   comboHeat: number;
+  calibration: CalibrationSnapshot;
 }
 
 export class GameRenderer {
@@ -150,15 +152,19 @@ export class GameRenderer {
       this.drawHandSkeletons(ctx, data.hands);
     }
 
-    if (data.gameState === 'menu') {
-      this.drawMenuOverlay(ctx, data);
-    } else if (data.gameState === 'gameover') {
-      this.drawGameOverOverlay(ctx, data);
-    }
+    if (data.calibration.active) {
+      this.drawCalibrationStage(ctx, data);
+    } else {
+      if (data.gameState === 'menu') {
+        this.drawMenuOverlay(ctx, data);
+      } else if (data.gameState === 'gameover') {
+        this.drawGameOverOverlay(ctx, data);
+      }
 
-    for (const target of data.menuTargets) {
-      if (!target.sliced) {
-        this.drawMenuTarget(ctx, target, data.timeSec);
+      for (const target of data.menuTargets) {
+        if (!target.sliced) {
+          this.drawMenuTarget(ctx, target, data.timeSec);
+        }
       }
     }
 
@@ -199,7 +205,7 @@ export class GameRenderer {
     this.drawBuffVignette(ctx, data);
     this.drawFloatingTexts(ctx, data.texts);
 
-    if (data.gameState === 'paused') {
+    if (data.gameState === 'paused' && !data.calibration.active) {
       this.drawPausedOverlay(ctx, data);
     }
 
@@ -317,6 +323,148 @@ export class GameRenderer {
       }
       ctx.restore();
     }
+  }
+
+  private drawCalibrationStage(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
+    const { calibration: cal, timeSec, hands, width, height } = data;
+    ctx.save();
+
+    if (cal.stage === 'slash' && !cal.slashVerified) {
+      const bobY = Math.sin(timeSec * 3.2) * 8;
+      const cx = cal.targetX;
+      const cy = cal.targetY + bobY;
+      const r = cal.targetRadius;
+
+      // 呼吸光晕
+      const glow = ctx.createRadialGradient(cx, cy, r * 0.4, cx, cy, r + 42);
+      glow.addColorStop(0, 'rgba(74, 222, 128, 0.32)');
+      glow.addColorStop(1, 'rgba(74, 222, 128, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 42, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 旋转虚线靶环
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(timeSec * 1.1);
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([14, 10]);
+      ctx.beginPath();
+      ctx.arc(0, 0, r + 22, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+
+      // 引导挥刀斜切虚线箭头
+      const swipeProgress = (timeSec * 1.15) % 1;
+      const xStart = cx - r * 1.9;
+      const yStart = cy + r * 0.85;
+      const xEnd = cx + r * 1.9;
+      const yEnd = cy - r * 0.85;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.72)';
+      ctx.lineWidth = 3.5;
+      ctx.setLineDash([10, 8]);
+      ctx.beginPath();
+      ctx.moveTo(xStart, yStart);
+      ctx.lineTo(xEnd, yEnd);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const dotX = xStart + (xEnd - xStart) * swipeProgress;
+      const dotY = yStart + (yEnd - yStart) * swipeProgress;
+      ctx.fillStyle = '#e0f2fe';
+      ctx.shadowColor = '#38bdf8';
+      ctx.shadowBlur = 14;
+      ctx.beginPath();
+      ctx.arc(dotX, dotY, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // 测试靶西瓜
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.48)';
+      ctx.shadowBlur = 18;
+      ctx.rotate(timeSec * 0.9);
+      drawFruitArt(ctx, 'watermelon', r, timeSec, false);
+      ctx.restore();
+
+      ctx.textAlign = 'center';
+      ctx.font = '800 18px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#fff6e5';
+      ctx.shadowColor = 'rgba(0,0,0,0.85)';
+      ctx.shadowBlur = 10;
+      ctx.fillText('⚡ 快速挥手斩断测试靶', cx, cy + r + 52);
+    } else if (cal.stage === 'fist') {
+      const fistHand = hands.find((h) => h.gesture === 'fist');
+      const cx = fistHand ? fistHand.x : width * 0.5;
+      const cy = fistHand ? fistHand.y : Math.max(250, height * 0.52);
+      const ringR = Math.max(66, Math.min(88, Math.min(width, height) * 0.1));
+
+      // 底圈
+      ctx.strokeStyle = 'rgba(255, 209, 102, 0.25)';
+      ctx.lineWidth = 10;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+
+      // 0.5s 充能弧
+      if (cal.fistProgress > 0.01) {
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 10;
+        ctx.lineCap = 'round';
+        ctx.shadowColor = '#f59e0b';
+        ctx.shadowBlur = 18;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ringR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * cal.fistProgress);
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+      }
+
+      ctx.textAlign = 'center';
+      ctx.font = '900 40px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#ffe28a';
+      ctx.fillText('✊', cx, cy + 14);
+
+      const pct = Math.round(cal.fistProgress * 100);
+      ctx.font = '800 18px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#fff6e5';
+      ctx.shadowColor = 'rgba(0,0,0,0.85)';
+      ctx.shadowBlur = 8;
+      ctx.fillText(
+        pct > 0 ? `护盾点亮中 ${pct}%` : '请握紧拳头保持 0.5 秒',
+        cx,
+        cy + ringR + 36,
+      );
+    } else if (cal.stage === 'environment') {
+      const cx = width * 0.5;
+      const cy = Math.max(250, height * 0.52);
+      const allGreen = cal.lightCheck === 'green' && cal.distanceCheck === 'green';
+      const color = allGreen ? '#4ade80' : '#fbbf24';
+
+      const glow = ctx.createRadialGradient(cx, cy, 18, cx, cy, 110);
+      glow.addColorStop(0, allGreen ? 'rgba(74, 222, 128, 0.35)' : 'rgba(251, 191, 36, 0.28)');
+      glow.addColorStop(1, 'rgba(74, 222, 128, 0)');
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 110, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 62 + Math.sin(timeSec * 6) * 4, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.font = '900 44px "PingFang SC", sans-serif';
+      ctx.fillStyle = color;
+      ctx.fillText(allGreen ? '✓' : '!', cx, cy + 16);
+    }
+
+    ctx.restore();
   }
 
   private drawMenuOverlay(ctx: CanvasRenderingContext2D, data: RenderContextData): void {

@@ -44,8 +44,11 @@ export interface TrackedHand {
   skeleton?: NormalizedPoint[];
 }
 
+export type InferenceThreadMode = 'worker' | 'main' | 'none';
+
 export interface VisionDiagnostics {
   fps: number;
+  renderFps: number;
   inferenceMs: number;
   lightingLuma: number;
   lightingStatus: 'good' | 'dim' | 'dark' | 'overexposed' | 'unknown';
@@ -53,6 +56,31 @@ export interface VisionDiagnostics {
   activeHands: number;
   predictedHands: number;
   delegate: 'GPU' | 'CPU' | 'none';
+  inferenceMode: InferenceThreadMode;
+  adaptiveTierLevel: number;
+  adaptiveTierLabel: string;
+  effectiveResolution: string;
+  frameSkip: number;
+  simulatedSlowdown: boolean;
+}
+
+export interface CalibrationSnapshot {
+  active: boolean;
+  stage: 'idle' | 'slash' | 'fist' | 'environment' | 'done' | 'skipped';
+  stepIndex: number; // 1 | 2 | 3 | 0
+  targetX: number;
+  targetY: number;
+  targetRadius: number;
+  slashVerified: boolean;
+  slashSpeedPxS: number;
+  fistProgress: number; // 0..1
+  fistVerified: boolean;
+  lightCheck: 'green' | 'warn';
+  distanceCheck: 'green' | 'warn';
+  lightHint: string;
+  distanceHint: string;
+  headline: string;
+  subtext: string;
 }
 
 export interface UserSettings {
@@ -65,6 +93,7 @@ export interface UserSettings {
   muted: boolean;
   showSkeleton: boolean;
   showDiagnostics: boolean;
+  calibrationCompleted: boolean;
 }
 
 export interface AchievementDef {
@@ -215,4 +244,5 @@ export interface HudSnapshot {
   slicedCount: number;
   deflectedCount: number;
   diagnostics: VisionDiagnostics;
+  calibration: CalibrationSnapshot;
 }

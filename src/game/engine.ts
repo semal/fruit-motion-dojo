@@ -1,5 +1,6 @@
 import { SoundEngine } from '../audio/soundEngine';
 import { MODE_META, SENSITIVITY_PROFILES } from '../config/gameConfig';
+import { CalibrationGuide } from '../vision/calibration';
 import { HandTracker } from '../vision/handTracker';
 import { ActiveSliceSegment, BladeManager, segmentCircleIntersect } from './blade';
 import { FRUIT_SPECS } from './fruits';
@@ -44,6 +45,7 @@ export interface EngineCallbacks {
   onHudUpdate?: (snap: HudSnapshot) => void;
   onProfileChange?: (profile: PlayerProfile) => void;
   onAchievementUnlocked?: (achievements: AchievementDef[]) => void;
+  onCalibrationFinished?: (skipped: boolean) => void;
 }
 
 export class GameEngine {
@@ -54,6 +56,8 @@ export class GameEngine {
   private renderer = new GameRenderer();
   private spawner = new WaveSpawner();
   private blades = new BladeManager();
+  private calibration = new CalibrationGuide();
+  private resumeAfterCalibration = false;
 
   private settings: UserSettings;
   private profile: PlayerProfile;
@@ -140,6 +144,39 @@ export class GameEngine {
     return this.state;
   }
 
+  public isCalibrating(): boolean {
+    return this.calibration.isActive();
+  }
+
+  public startCalibration(): void {
+    if (this.state === 'playing') {
+      this.state = 'paused';
+      this.resumeAfterCalibration = true;
+    } else {
+      this.resumeAfterCalibration = false;
+    }
+    this.blades.clearAll();
+    this.calibration.start(this.width, this.height);
+    this.pushHud(true);
+  }
+
+  public skipCalibration(): void {
+    if (!this.calibration.isActive()) return;
+    this.calibration.skip();
+    this.finishCalibrationTransition(true);
+  }
+
+  private finishCalibrationTransition(skipped: boolean): void {
+    if (this.resumeAfterCalibration && this.state === 'paused') {
+      this.state = 'playing';
+      this.lastFrameMs = performance.now();
+    }
+    this.resumeAfterCalibration = false;
+    this.blades.clearAll();
+    this.callbacks.onCalibrationFinished?.(skipped);
+    this.pushHud(true);
+  }
+
   public applySettings(next: UserSettings): void {
     this.settings = { ...next };
     const sens = SENSITIVITY_PROFILES[next.sensitivity];
@@ -202,6 +239,7 @@ export class GameEngine {
     this.canvas.height = Math.floor(this.height * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
+    this.calibration.updateViewport(this.width, this.height);
     if (this.state === 'menu') {
       this.setupMenuTargets();
     } else if (this.state === 'gameover') {
@@ -373,7 +411,11 @@ export class GameEngine {
       this.blades.clearTrack('mouse');
       this.blades.pushPoint('mouse', this.pointerX, this.pointerY, performance.now(), this.width);
 
-      if ((this.state === 'menu' || this.state === 'gameover') && !this.pendingAction) {
+      if (
+        !this.calibration.isActive() &&
+        (this.state === 'menu' || this.state === 'gameover') &&
+        !this.pendingAction
+      ) {
         for (const t of this.menuTargets) {
           if (!t.sliced && Math.hypot(this.pointerX - t.x, this.pointerY - t.y) <= t.radius + 14) {
             this.triggerMenuTarget(t, -Math.PI / 4);
@@ -400,6 +442,71 @@ export class GameEngine {
   private tick(nowMs: number): void {
     const rawDt = Math.min(0.05, Math.max(0.001, (nowMs - this.lastFrameMs) / 1000));
     this.lastFrameMs = nowMs;
+    this.tracker.recordRenderFrame(nowMs);
+
+    // 3 秒交互式手势校准引导期间：保持 60 FPS 手势追踪、刀光与特效，暂停游戏逻辑
+    if (this.calibration.isActive()) {
+      this.timeSec += rawDt;
+      this.hands = this.tracker.detect(nowMs, this.width, this.height);
+      const activeSegments: ActiveSliceSegment[] = [];
+
+      for (const hand of this.hands) {
+        if (hand.gesture === 'fist') {
+          this.blades.clearTrack(hand.id);
+        } else {
+          const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
+          if (seg) {
+            activeSegments.push(seg);
+            if (seg.speed > 1300) {
+              this.sound.playWhoosh(seg.speed / 1200);
+            }
+          }
+        }
+      }
+
+      if (this.pointerDown && this.pointerMoved) {
+        this.pointerMoved = false;
+        const seg = this.blades.pushPoint('mouse', this.pointerX, this.pointerY, nowMs, this.width);
+        if (seg) activeSegments.push(seg);
+      }
+
+      this.blades.prune(nowMs);
+
+      const calEvent = this.calibration.update(
+        rawDt * 1000,
+        this.hands,
+        activeSegments,
+        this.tracker.getDiagnostics(),
+      );
+      if (calEvent.slashPassed) {
+        const { x, y, angle } = calEvent.slashPassed;
+        this.sound.unlock();
+        this.sound.playSlice(2);
+        this.spawnSlicedFruitFx('watermelon', x, y, 58, 0, angle, 0, -100);
+        this.spawnShockwave(x, y, 200, '#4ade80', 6);
+        this.spawnText(x, y - 34, '⚡ 出刀速度通过!', undefined, '#4ade80', 1.15);
+        this.shakeMag = Math.max(this.shakeMag, 7);
+      }
+      if (calEvent.fistPassed) {
+        const { x, y } = calEvent.fistPassed;
+        this.sound.playParry();
+        this.spawnShockwave(x, y, 220, '#ffd166', 6);
+        this.spawnSparks(x, y, '#ffd166', 24);
+        this.spawnText(x, y - 42, '✊ 弹反护盾已点亮!', undefined, '#ffe28a', 1.15);
+      }
+      if (calEvent.finished) {
+        this.sound.playAchievement();
+        this.finishCalibrationTransition(false);
+      }
+
+      this.updatePhysics(rawDt, rawDt);
+      this.renderFrame(nowMs);
+      if (nowMs - this.lastHudPushMs >= 60) {
+        this.pushHud(true);
+        this.lastHudPushMs = nowMs;
+      }
+      return;
+    }
 
     // 暂停状态只绘制当前画面与摄像头实时反馈，不推进游戏逻辑
     if (this.state === 'paused') {
@@ -563,6 +670,7 @@ export class GameEngine {
       bladeTracks: this.blades.getTracks(),
       hands: this.hands,
       comboHeat: this.comboHeat,
+      calibration: this.calibration.getSnapshot(),
     });
   }
 
@@ -1058,7 +1166,15 @@ export class GameEngine {
 
   private pushHud(force: boolean): void {
     if (!this.callbacks.onHudUpdate) return;
-    if (!force && this.state === 'menu' && !this.settings.showDiagnostics) return;
+    if (
+      !force &&
+      this.state === 'menu' &&
+      !this.settings.showDiagnostics &&
+      !this.calibration.isActive() &&
+      this.tracker.getStatus() !== 'ready'
+    ) {
+      return;
+    }
 
     const activePom = this.fruits.find((f) => f.multiSliceActive);
     this.callbacks.onHudUpdate({
@@ -1076,6 +1192,7 @@ export class GameEngine {
       slicedCount: this.slicedCount,
       deflectedCount: this.deflectedCount,
       diagnostics: this.tracker.getDiagnostics(),
+      calibration: this.calibration.getSnapshot(),
     });
   }
 }

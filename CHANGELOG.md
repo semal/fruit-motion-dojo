@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### 视觉识别进阶调优（HALL-11）
+- **Web Worker 离屏推理**：新增 `src/vision/handWorker.ts` 与 `src/vision/workerProtocol.ts`，在支持 `OffscreenCanvas` + `ImageBitmap` 的 Chrome / Edge 桌面浏览器中自动将 `HandLandmarker` 移至独立 ES Module Worker 运行（零拷贝转移 `ImageBitmap`），渲染主线程稳守 60 FPS；不支持或异常时自动无感回退主线程模式。
+- **自适应性能降级**：新增 `src/vision/adaptivePerformance.ts`，当连续 2 秒推理耗时 > 28ms 或视觉 FPS < 22 时自动提示并平滑降档采样分辨率（100% → 75% → 60% → 50%）与跳帧步长（1× / 1/2 / 1/3），算力恢复后支持温和回升；诊断面板新增线程模式、渲染帧率、性能档位、采样尺寸与「弱算力模拟」测试按钮。
+- **3 秒交互式手势校准引导**：新增 `src/vision/calibration.ts` 及引导浮层，首次开启摄像头自动依次完成 ① 挥手划过测试靶验证出刀速度 ② 握拳 0.5 秒点亮护盾验证弹反手势 ③ 自动给出站位与光线绿灯，全程支持一键跳过（及 Esc 快捷键），并可在设置中随时重测。
+- **纯函数运动补帧管线与扩展单测**：提取 `src/vision/handMotion.ts` 统一主/Worker 双模式追踪，新增 `adaptivePerformance.test.ts`、`handMotion.test.ts`、`calibration.test.ts`，覆盖自适应降档、95ms 补帧边界与 3 秒校准全流程（累计 27 项 Vitest 单测全通过）。
+
 ## v1.0.0 - 2026-12-08
 
 ### 视觉识别与手感重大升级

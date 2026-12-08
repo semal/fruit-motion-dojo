@@ -103,6 +103,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   muted: false,
   showSkeleton: false,
   showDiagnostics: false,
+  calibrationCompleted: false,
 };
 
 export const ACHIEVEMENTS: AchievementDef[] = [
