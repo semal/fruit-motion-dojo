@@ -15,12 +15,20 @@ import {
   ModelSourceMode,
   PlayerProfile,
   QualityPreset,
+  RunSummary,
   SensitivityLevel,
   UserSettings,
   VisionDiagnostics,
 } from './game/types';
 import { loadDailyRecord } from './game/dailyChallenge';
 import { PwaStatusSnapshot, registerPwaServiceWorker } from './pwa/registerSw';
+import {
+  buildPosterFilename,
+  copyPosterToClipboard,
+  downloadPosterPng,
+  renderScorePoster,
+  sharePosterPng,
+} from './share/poster';
 import { AdaptiveDecision } from './vision/adaptivePerformance';
 import { HandTracker, TrackerStatus } from './vision/handTracker';
 import { defaultModelCacheStore, formatBytes } from './vision/modelCache';
@@ -95,6 +103,17 @@ const btnProfile = document.getElementById('btn-profile') as HTMLButtonElement;
 const btnSettings = document.getElementById('btn-settings') as HTMLButtonElement;
 const btnHelp = document.getElementById('btn-help') as HTMLButtonElement;
 
+const shareDockEl = document.getElementById('share-dock') as HTMLElement;
+const btnOpenPoster = document.getElementById('btn-open-poster') as HTMLButtonElement;
+const posterModal = document.getElementById('poster-modal') as HTMLElement;
+const posterPreviewEl = document.getElementById('poster-preview') as HTMLImageElement;
+const posterLoadingEl = document.getElementById('poster-loading') as HTMLElement;
+const posterStatusEl = document.getElementById('poster-status') as HTMLElement;
+const chkPosterCamera = document.getElementById('chk-poster-camera') as HTMLInputElement;
+const btnPosterDownload = document.getElementById('btn-poster-download') as HTMLButtonElement;
+const btnPosterCopy = document.getElementById('btn-poster-copy') as HTMLButtonElement;
+const btnPosterShare = document.getElementById('btn-poster-share') as HTMLButtonElement;
+
 const settingsModal = document.getElementById('settings-modal') as HTMLElement;
 const profileModal = document.getElementById('profile-modal') as HTMLElement;
 const helpModal = document.getElementById('help-modal') as HTMLElement;
@@ -154,6 +173,9 @@ let settings: UserSettings = loadSettings();
 const sound = new SoundEngine();
 let loaderHideTimer: number | null = null;
 let lastPwaOnline = typeof navigator !== 'undefined' ? navigator.onLine : true;
+let latestRunSummary: RunSummary | null = null;
+let latestPosterCanvas: HTMLCanvasElement | null = null;
+let posterRenderToken = 0;
 
 function showToast(icon: string, title: string, desc: string, durationMs = 4200): void {
   const el = document.createElement('div');
@@ -429,6 +451,11 @@ function updateHud(snap: HudSnapshot): void {
   }
 
   lastRenderedState = snap.state;
+  shareDockEl.classList.toggle('hidden', snap.state !== 'gameover');
+  if (snap.state !== 'gameover') {
+    latestRunSummary = null;
+    latestPosterCanvas = null;
+  }
 
   const pills: string[] = [];
   if (snap.pomegranateHits > 0) {
@@ -495,6 +522,10 @@ const engine = new GameEngine(canvasEl, tracker, sound, settings, {
   onHudUpdate: updateHud,
   onProfileChange: renderProfileModal,
   onAchievementUnlocked: showAchievementToasts,
+  onGameOver: (summary) => {
+    latestRunSummary = summary;
+    shareDockEl.classList.remove('hidden');
+  },
   onCalibrationFinished: (skipped) => {
     if (!settings.calibrationCompleted) {
       updateSettings({ calibrationCompleted: true });
@@ -504,6 +535,71 @@ const engine = new GameEngine(canvasEl, tracker, sound, settings, {
     }
   },
 });
+
+function syncPosterPrivacyUi(): void {
+  chkPosterCamera.checked = settings.posterIncludeCamera;
+  posterStatusEl.textContent = settings.posterIncludeCamera
+    ? '已开启实景同框：海报/高光可能包含摄像头画面'
+    : '默认隐私保护：海报不含摄像头人脸';
+}
+
+async function refreshPosterPreview(): Promise<void> {
+  const summary = latestRunSummary ?? engine.getRunSummary();
+  if (!summary) {
+    posterStatusEl.textContent = '暂无本局战绩，请先完成一局后再生成海报';
+    return;
+  }
+
+  const token = ++posterRenderToken;
+  posterLoadingEl.classList.remove('hidden');
+  posterStatusEl.textContent = '正在渲染 1080×1920 高清海报…';
+  btnPosterDownload.disabled = true;
+  btnPosterCopy.disabled = true;
+  btnPosterShare.disabled = true;
+
+  try {
+    const liveHighlights = engine.getHighlights();
+    const canvas = await renderScorePoster({
+      summary: {
+        ...summary,
+        highlights: liveHighlights.length > 0 ? liveHighlights : summary.highlights,
+      },
+      includeCamera: settings.posterIncludeCamera,
+      appVersion: APP_VERSION,
+    });
+    if (token !== posterRenderToken) return;
+    latestPosterCanvas = canvas;
+    posterPreviewEl.src = canvas.toDataURL('image/png');
+    const hlCount = liveHighlights.length || summary.highlights.length;
+    posterStatusEl.textContent = settings.posterIncludeCamera
+      ? `已生成 · 实景同框开启${hlCount ? ` · 含 ${hlCount} 帧高光` : ''}`
+      : `已生成 · 隐私模式（纯木板）${hlCount ? ` · 含 ${hlCount} 帧高光` : ''}`;
+    btnPosterDownload.disabled = false;
+    btnPosterCopy.disabled = false;
+    btnPosterShare.disabled = false;
+  } catch (err) {
+    if (token !== posterRenderToken) return;
+    console.error(err);
+    posterStatusEl.textContent = '海报渲染失败，请重试';
+    showToast('⚠️', '海报生成失败', '请刷新后重试，或换浏览器再试', 3600);
+  } finally {
+    if (token === posterRenderToken) {
+      posterLoadingEl.classList.add('hidden');
+    }
+  }
+}
+
+async function openPosterModal(): Promise<void> {
+  sound.unlock();
+  latestRunSummary = engine.getRunSummary() ?? latestRunSummary;
+  if (!latestRunSummary) {
+    showToast('🖼️', '暂无战绩可分享', '先完成一局结算后再生成海报', 2800);
+    return;
+  }
+  syncPosterPrivacyUi();
+  posterModal.classList.remove('hidden');
+  await refreshPosterPreview();
+}
 
 function syncSettingsUi(): void {
   bgModeLabel.textContent = BG_LABELS[settings.bgMode];
@@ -575,11 +671,13 @@ window.addEventListener('keydown', (e) => {
     const anyModalOpen =
       !settingsModal.classList.contains('hidden') ||
       !profileModal.classList.contains('hidden') ||
-      !helpModal.classList.contains('hidden');
+      !helpModal.classList.contains('hidden') ||
+      !posterModal.classList.contains('hidden');
     if (anyModalOpen && e.code === 'Escape') {
       settingsModal.classList.add('hidden');
       profileModal.classList.add('hidden');
       helpModal.classList.add('hidden');
+      posterModal.classList.add('hidden');
       return;
     }
     if (!anyModalOpen && (engine.getState() === 'playing' || engine.getState() === 'paused')) {
@@ -707,9 +805,53 @@ document.querySelectorAll<HTMLElement>('[data-close]').forEach((btn) => {
   });
 });
 
-[settingsModal, profileModal, helpModal].forEach((modal) => {
+[settingsModal, profileModal, helpModal, posterModal].forEach((modal) => {
   modal.addEventListener('click', (e) => {
     if (e.target === modal) modal.classList.add('hidden');
+  });
+});
+
+btnOpenPoster.addEventListener('click', () => {
+  void openPosterModal();
+});
+
+chkPosterCamera.addEventListener('change', () => {
+  updateSettings({ posterIncludeCamera: chkPosterCamera.checked });
+  syncPosterPrivacyUi();
+  if (!posterModal.classList.contains('hidden')) {
+    void refreshPosterPreview();
+  }
+});
+
+btnPosterDownload.addEventListener('click', () => {
+  sound.unlock();
+  if (!latestPosterCanvas || !latestRunSummary) return;
+  downloadPosterPng(latestPosterCanvas, buildPosterFilename(latestRunSummary));
+  showToast('⬇️', '海报已下载', '1080p PNG 已保存到本地，可发到微信/朋友圈', 3200);
+});
+
+btnPosterCopy.addEventListener('click', () => {
+  sound.unlock();
+  if (!latestPosterCanvas) return;
+  void copyPosterToClipboard(latestPosterCanvas).then((mode) => {
+    if (mode === 'copied') {
+      showToast('📋', '已复制到剪贴板', '可直接粘贴到微信、小红书等应用', 3200);
+    } else {
+      showToast('⬇️', '已改为下载', '当前环境不支持复制图片，已为你下载 PNG', 3400);
+    }
+  });
+});
+
+btnPosterShare.addEventListener('click', () => {
+  sound.unlock();
+  if (!latestPosterCanvas || !latestRunSummary) return;
+  const title = `我在体感切水果拿下 ${latestRunSummary.score} 分（${latestRunSummary.rank} 评级）！`;
+  void sharePosterPng(latestPosterCanvas, title).then((mode) => {
+    if (mode === 'shared') {
+      showToast('📤', '已调起系统分享', '选一个渠道把战绩海报发出去吧', 2800);
+    } else {
+      showToast('⬇️', '已下载海报', '当前设备不支持系统分享，已改为下载 PNG', 3400);
+    }
   });
 });
 

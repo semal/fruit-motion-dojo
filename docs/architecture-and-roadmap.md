@@ -31,7 +31,12 @@ src/
 │   └── __tests__/           # 碰撞几何与成长成就单元测试
 ├── audio/
 │   └── soundEngine.ts       # Web Audio API 过程化音效合成（带主音量节点）
-└── main.ts                  # UI 壳层、设置抽屉、战绩成就弹窗、实时诊断面板与快捷键
+├── share/
+│   ├── playUrl.ts           # 在线试玩链接解析（localhost → GitHub Pages）
+│   ├── qrcode.ts            # 无依赖 QR（字节模式 / ECC M）矩阵与 Canvas 绘制
+│   ├── poster.ts            # 1080×1920 战绩海报离屏渲染、下载/复制/系统分享
+│   └── __tests__/           # 隐私过滤、二维码与海报导出单测
+└── main.ts                  # UI 壳层、设置抽屉、战绩成就弹窗、海报分享、实时诊断面板与快捷键
 ```
 
 ---
@@ -67,4 +72,5 @@ src/
 - **v1.1**（已完成）：模型离线缓存（Service Worker + Cache Storage + `npm run fetch-models` 本地自托管回退 + 真实进度条与重试），弱网与离线秒开（详见 `docs/offline-and-model-hosting.md`）。
 - **v1.2**：Web Worker 离屏推理（OffscreenCanvas + `ImageBitmap`），彻底解放低配笔记本主线程。
 - **v1.3**：双人同屏合作 / 分屏 PK 模式（利用已有的双槽位追踪扩展为左右半屏独立计分）。
-- **v1.4**：轻量云端排行榜与战绩分享海报生成（直接 Canvas 导出战绩图）。
+- **v1.4**：战绩分享海报与精彩高光定格（HALL-13，离屏 1080p Canvas + 默认隐私保护；云端排行榜仍待后续）。
+- **v1.5**：轻量云端排行榜与跨设备战绩同步。

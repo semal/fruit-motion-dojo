@@ -167,6 +167,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   showDiagnostics: false,
   calibrationCompleted: false,
   modelSourceMode: 'auto',
+  posterIncludeCamera: false,
 };
 
 export const ACHIEVEMENTS: AchievementDef[] = [

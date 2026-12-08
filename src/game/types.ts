@@ -116,6 +116,11 @@ export interface UserSettings {
   showDiagnostics: boolean;
   calibrationCompleted: boolean;
   modelSourceMode: ModelSourceMode;
+  /**
+   * 战绩海报 / 高光定格是否允许摄像头实景同框。
+   * 默认 false：只抓拍纯木板游戏画面，避免泄露人脸。
+   */
+  posterIncludeCamera: boolean;
 }
 
 export interface AchievementDef {
@@ -256,6 +261,18 @@ export interface DualSideSummary {
   crossSlashCount: number;
 }
 
+export type HighlightKind = 'cross_slash' | 'pomegranate_10';
+
+/** 本局精彩瞬间定格（默认不含摄像头人脸） */
+export interface HighlightShot {
+  kind: HighlightKind;
+  dataUrl: string;
+  includeCamera: boolean;
+  width: number;
+  height: number;
+  capturedAt: number;
+}
+
 export interface RunSummary {
   mode: GameMode;
   score: number;
@@ -267,6 +284,7 @@ export interface RunSummary {
   deflectedCount: number;
   crossSlashCount: number;
   newlyUnlocked: AchievementDef[];
+  highlights: HighlightShot[];
   /** 双人 PK 结算 */
   duel?: {
     winner: PlayerSide | 'draw';
