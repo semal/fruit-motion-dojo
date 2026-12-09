@@ -31,6 +31,8 @@ import {
   FruitKind,
   GameMode,
   GameState,
+  HighlightKind,
+  HighlightShot,
   HudSnapshot,
   JuiceParticle,
   JuiceStain,
@@ -43,6 +45,7 @@ import {
   TrackedHand,
   UserSettings,
 } from './types';
+import type { RenderContextData } from './renderer';
 
 interface ComboBucket {
   count: number;
@@ -60,6 +63,8 @@ export interface EngineCallbacks {
   onProfileChange?: (profile: PlayerProfile) => void;
   onAchievementUnlocked?: (achievements: AchievementDef[]) => void;
   onCalibrationFinished?: (skipped: boolean) => void;
+  /** 进入结算页时回调，便于 UI 展示「生成战绩海报」入口 */
+  onGameOver?: (summary: RunSummary) => void;
 }
 
 export class GameEngine {
@@ -98,6 +103,9 @@ export class GameEngine {
   private maxPomegranateHits = 0;
   private comboHeat = 0;
   private runSummary: RunSummary | null = null;
+  private highlights: HighlightShot[] = [];
+  private pendingHighlightKind: HighlightKind | null = null;
+  private capturedPomegranate10 = false;
 
   private dualP1 = createEmptyDualStats();
   private dualP2 = createEmptyDualStats();
@@ -164,6 +172,14 @@ export class GameEngine {
 
   public getState(): GameState {
     return this.state;
+  }
+
+  public getRunSummary(): RunSummary | null {
+    return this.runSummary;
+  }
+
+  public getHighlights(): HighlightShot[] {
+    return [...this.highlights];
   }
 
   public isCalibrating(): boolean {
@@ -412,6 +428,9 @@ export class GameEngine {
     this.maxPomegranateHits = 0;
     this.comboHeat = 0;
     this.runSummary = null;
+    this.highlights = [];
+    this.pendingHighlightKind = null;
+    this.capturedPomegranate10 = false;
     this.dualP1 = createEmptyDualStats();
     this.dualP2 = createEmptyDualStats();
     this.unionCritCount = 0;
@@ -494,6 +513,7 @@ export class GameEngine {
       deflectedCount: this.deflectedCount,
       crossSlashCount: this.crossSlashCount,
       newlyUnlocked,
+      highlights: [...this.highlights],
       duel: duel
         ? {
             winner: duel.winner,
@@ -518,6 +538,7 @@ export class GameEngine {
     void this.tracker.setNumHands(2);
     this.setupGameOverTargets();
     this.pushHud(true);
+    this.callbacks.onGameOver?.(this.runSummary);
   }
 
   private bindPointerFallback(): void {
@@ -768,11 +789,8 @@ export class GameEngine {
     }
   }
 
-  private renderFrame(nowMs: number): void {
-    const shakeX = this.shakeMag > 0.2 ? (Math.random() - 0.5) * this.shakeMag * 2 : 0;
-    const shakeY = this.shakeMag > 0.2 ? (Math.random() - 0.5) * this.shakeMag * 2 : 0;
-
-    this.renderer.render(this.ctx, {
+  private buildRenderData(nowMs: number, shakeX: number, shakeY: number): RenderContextData {
+    return {
       width: this.width,
       height: this.height,
       timeSec: this.timeSec,
@@ -817,7 +835,71 @@ export class GameEngine {
             : null
           : null,
       handSideByTrack: this.handSideByTrack,
-    });
+    };
+  }
+
+  private queueHighlightCapture(kind: HighlightKind): void {
+    // 同帧末尾再抓拍，确保冲击波/飘字已经写入渲染列表
+    this.pendingHighlightKind = kind;
+  }
+
+  /**
+   * 抓拍当前游戏画面。默认强制纯木板背景（不含摄像头人脸）；
+   * 仅当设置 `posterIncludeCamera` 为 true 时保留当前背景融合模式。
+   */
+  private captureHighlightFrame(kind: HighlightKind): void {
+    const includeCamera = this.settings.posterIncludeCamera === true;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = this.canvas.width;
+    offscreen.height = this.canvas.height;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) return;
+
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const data = this.buildRenderData(performance.now(), 0, 0);
+    if (!includeCamera) {
+      data.bgMode = 'wood';
+      data.video = null;
+      data.videoReady = false;
+      data.showSkeleton = false;
+    }
+    this.renderer.render(ctx, data);
+
+    let dataUrl = '';
+    try {
+      dataUrl = offscreen.toDataURL('image/jpeg', 0.92);
+    } catch {
+      return;
+    }
+
+    const shot: HighlightShot = {
+      kind,
+      dataUrl,
+      includeCamera,
+      width: this.width,
+      height: this.height,
+      capturedAt: Date.now(),
+    };
+
+    // 每种高光只保留最新一帧，总量最多 3 张
+    this.highlights = this.highlights.filter((h) => h.kind !== kind);
+    this.highlights.push(shot);
+    if (this.highlights.length > 3) {
+      this.highlights = this.highlights.slice(-3);
+    }
+  }
+
+  private renderFrame(nowMs: number): void {
+    const shakeX = this.shakeMag > 0.2 ? (Math.random() - 0.5) * this.shakeMag * 2 : 0;
+    const shakeY = this.shakeMag > 0.2 ? (Math.random() - 0.5) * this.shakeMag * 2 : 0;
+
+    this.renderer.render(this.ctx, this.buildRenderData(nowMs, shakeX, shakeY));
+
+    if (this.pendingHighlightKind) {
+      const kind = this.pendingHighlightKind;
+      this.pendingHighlightKind = null;
+      this.captureHighlightFrame(kind);
+    }
   }
 
   private tryTriggerCrossOrUnionCrit(nowMs: number): void {
@@ -1000,6 +1082,12 @@ export class GameEngine {
     // 每次挥砍留下红宝石刀痕微震
     fruit.x += Math.cos(seg.angle) * 4;
     fruit.y += Math.sin(seg.angle) * 4;
+
+    if (hits >= 10 && !this.capturedPomegranate10) {
+      this.capturedPomegranate10 = true;
+      this.queueHighlightCapture('pomegranate_10');
+    }
+
     this.pushHud(true);
   }
 
@@ -1108,6 +1196,7 @@ export class GameEngine {
         this.spawnShockwave(fruit.x, fruit.y, 220, '#ffd60a', 5);
         this.spawnText(fruit.x, fruit.y - 45, '⚔️ 双刀合斩 +5!', '双手齐鸣暴击', '#ffd60a', 1.25);
         this.shakeMag = Math.max(this.shakeMag, 8);
+        this.queueHighlightCapture('cross_slash');
       }
     }
 
@@ -1134,6 +1223,7 @@ export class GameEngine {
 
     this.addScore(5, null);
     this.spawnText(cx, cy - 28, '⚔️ 十字合斩 +5!', `剑气斩裂 ${targets.length} 个水果`, '#ffe28a', 1.3);
+    this.queueHighlightCapture('cross_slash');
     this.pushHud(true);
   }
 

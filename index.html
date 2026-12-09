@@ -128,6 +128,43 @@
         </div>
       </div>
 
+      <!-- 结算页战绩海报入口 -->
+      <div id="share-dock" class="share-dock hidden" role="region" aria-label="战绩分享">
+        <button id="btn-open-poster" class="btn-primary share-dock-btn" type="button">
+          🖼️ 生成战绩海报
+        </button>
+        <span class="share-dock-hint">1080p 高清 · 默认可安心分享（不含人脸）</span>
+      </div>
+
+      <!-- 战绩海报预览与分享 -->
+      <div id="poster-modal" class="modal hidden" aria-modal="true" role="dialog">
+        <div class="modal-card poster-card">
+          <div class="modal-header">
+            <h2>🖼️ 道场战绩海报</h2>
+            <button class="icon-close" data-close="poster-modal" type="button">✕</button>
+          </div>
+          <div class="modal-body poster-body">
+            <div class="poster-preview-wrap">
+              <img id="poster-preview" class="poster-preview" alt="战绩海报预览" />
+              <div id="poster-loading" class="poster-loading">正在渲染 1080p 海报…</div>
+            </div>
+            <label class="poster-privacy-toggle" for="chk-poster-camera">
+              <input id="chk-poster-camera" type="checkbox" />
+              <span>
+                <strong>实景同框</strong>
+                <small>默认关闭。开启后高光/海报可含摄像头画面（可能露出人脸）</small>
+              </span>
+            </label>
+            <p id="poster-status" class="poster-status">默认隐私保护：纯木板画面，不含摄像头人脸</p>
+          </div>
+          <div class="modal-footer poster-actions">
+            <button id="btn-poster-download" class="btn-primary" type="button">⬇️ 下载 PNG</button>
+            <button id="btn-poster-copy" class="btn-ghost" type="button">📋 复制图片</button>
+            <button id="btn-poster-share" class="btn-ghost" type="button">📤 系统分享</button>
+          </div>
+        </div>
+      </div>
+
       <!-- 右下角快捷控制栏 -->
       <div id="controls-dock" class="controls-dock">
         <button id="btn-camera-toggle" class="dock-btn" title="开启/关闭摄像头">
