@@ -149,6 +149,33 @@ describe('AdaptivePerformanceController', () => {
     expect(dMin.width).toBeGreaterThanOrEqual(160);
     expect(dMin.height).toBeGreaterThanOrEqual(120);
   });
+
+  it('scales FPS thresholds by frameSkip stride to prevent death-spiral and allow recovery', () => {
+    const ctrl = new AdaptivePerformanceController({
+      cooldownMs: 0,
+      sustainedDegradeMs: 100,
+      recoveryStableMs: 500,
+    });
+
+    // 降档至 Tier 2 (frameSkip=1, stride=2)
+    ctrl.update({ nowMs: 0, inferenceMs: 35, fps: 18 });
+    ctrl.update({ nowMs: 150, inferenceMs: 35, fps: 18 }); // Tier 1
+    ctrl.update({ nowMs: 200, inferenceMs: 35, fps: 18 });
+    ctrl.update({ nowMs: 350, inferenceMs: 35, fps: 18 }); // Tier 2 (frameSkip=1)
+    expect(ctrl.getTier().level).toBe(2);
+    expect(ctrl.getTier().frameSkip).toBe(1);
+
+    // 在 frameSkip=1 下，30 FPS 摄像头最高只能 15 FPS；fps=14 且推理 12ms 不应继续降档到 Tier 3
+    expect(ctrl.update({ nowMs: 500, inferenceMs: 12, fps: 14 }).changed).toBe(false);
+    expect(ctrl.update({ nowMs: 800, inferenceMs: 12, fps: 14 }).changed).toBe(false);
+    expect(ctrl.getTier().level).toBe(2);
+
+    // 持续稳定 500ms（14 >= 26/2 = 13）后应能平滑回升至 Tier 1
+    const rec = ctrl.update({ nowMs: 1050, inferenceMs: 12, fps: 14 });
+    expect(rec.changed).toBe(true);
+    expect(rec.direction).toBe('recovered');
+    expect(rec.tier.level).toBe(1);
+  });
 });
 
 describe('Worker Capability Detection', () => {

@@ -126,9 +126,15 @@ export class AdaptivePerformanceController {
 
   public update(sample: PerformanceSample): AdaptiveDecision {
     const { nowMs, inferenceMs, fps } = sample;
+    const currentTier = this.getTier();
+    const stride = currentTier.frameSkip + 1;
+    const effectiveMinFps = this.minFps / stride;
+    const effectiveRecoveryMinFps = this.recoveryMinFps / stride;
+
     const highLatency = inferenceMs > this.inferenceThresholdMs;
-    // fps === 0 表示首个统计周期尚未完成，仅在已采集到有效帧率时触发 low_fps 判定
-    const lowFps = fps > 0 && fps < this.minFps;
+    // fps === 0 表示首个统计周期尚未完成，仅在已采集到有效帧率时触发 low_fps 判定；
+    // 按当前跳帧步长折算阈值，避免跳帧本身导致 fps 永久低于 minFps 而连环降档/无法回升
+    const lowFps = fps > 0 && fps < effectiveMinFps;
     const overloaded = highLatency || lowFps;
 
     const inCooldown = nowMs - this.lastTransitionMs < this.cooldownMs;
@@ -184,7 +190,7 @@ export class AdaptivePerformanceController {
       this.tierIndex > 0 &&
       inferenceMs > 0 &&
       inferenceMs <= this.recoveryInferenceMs &&
-      (fps === 0 || fps >= this.recoveryMinFps);
+      (fps === 0 || fps >= effectiveRecoveryMinFps);
 
     if (veryHealthy) {
       if (this.healthyStartMs === null) {

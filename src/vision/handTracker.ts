@@ -33,6 +33,31 @@ const WORKER_INIT_TIMEOUT_MS = 20_000;
 const WORKER_FIRST_FRAME_WATCHDOG_MS = 12_000;
 const WORKER_FRAME_WATCHDOG_MS = 3_000;
 const SIMULATED_SLOW_DELAY_MS = 34;
+const MAX_GPU_INFERENCE_WIDTH = 640;
+const MAX_CPU_INFERENCE_WIDTH = 320;
+
+export function supportsMainThreadWebGL2(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function computeEffectiveInferenceScale(
+  videoWidth: number,
+  tierScale: number,
+  delegate: 'GPU' | 'CPU' | 'none',
+): number {
+  const maxWidth = delegate === 'CPU' ? MAX_CPU_INFERENCE_WIDTH : MAX_GPU_INFERENCE_WIDTH;
+  const widthCapScale = videoWidth > maxWidth ? maxWidth / videoWidth : 1;
+  return Math.min(tierScale, widthCapScale);
+}
 
 export type TrackerStatus = 'idle' | 'loading' | 'ready' | 'error';
 
@@ -328,7 +353,7 @@ export class HandTracker {
       adaptiveTierLevel: tier.level,
       adaptiveTierLabel: tier.label,
       effectiveResolution: this.effectiveResLabel,
-      frameSkip: tier.frameSkip,
+      frameSkip: this.inferenceMode === 'worker' ? 0 : tier.frameSkip,
       simulatedSlowdown: this.simulatedSlowdown,
       modelSource: this.modelSourceLabel,
       modelInitMs: this.modelInitMs,
@@ -423,7 +448,22 @@ export class HandTracker {
           });
 
           const ok = await this.tryInitWorker(workerAssets);
-          if (ok) {
+          if (ok && this.delegate === 'CPU' && supportsMainThreadWebGL2()) {
+            // Worker 仅支持 CPU（通常 3-6 FPS），若主线程支持 WebGL2 GPU 则优先切至主线程 GPU
+            try {
+              this.setStatus('loading', 'Worker 未启用 GPU，正在切换主线程 GPU 加速...');
+              const mainLoaded = await this.initMainThreadLandmarker(abortController.signal, ['GPU']);
+              this.disposeWorker();
+              this.landmarker = mainLoaded.landmarker;
+              this.modelSourceLabel = mainLoaded.sourceLabel;
+              this.modelFromCache = mainLoaded.fromCache;
+              this.inferenceMode = 'main';
+            } catch {
+              // 主线程 GPU 也不可用，保留 Worker CPU 以确保主线程渲染 60 FPS
+              this.modelSourceLabel = workerAssets.sourceLabel;
+              this.modelFromCache = workerAssets.fromCache;
+            }
+          } else if (ok) {
             this.modelSourceLabel = workerAssets.sourceLabel;
             this.modelFromCache = workerAssets.fromCache;
           } else {
@@ -653,6 +693,7 @@ export class HandTracker {
 
   private async initMainThreadLandmarker(
     signal?: AbortSignal,
+    delegates: readonly ('GPU' | 'CPU')[] = ['GPU', 'CPU'],
   ): Promise<{ landmarker: HandLandmarker; sourceLabel: string; fromCache: boolean }> {
     const simdSupported = await FilesetResolver.isSimdSupported(false);
     const variant = simdSupported ? 'simd' : 'nosimd';
@@ -668,7 +709,7 @@ export class HandTracker {
     });
 
     let lastErr: unknown;
-    for (const delegate of ['GPU', 'CPU'] as const) {
+    for (const delegate of delegates) {
       const loaderBlobUrl = URL.createObjectURL(
         new Blob([assets.wasmLoaderBuffer], { type: 'text/javascript' }),
       );
@@ -782,8 +823,8 @@ export class HandTracker {
     const hasNewVideoFrame = this.video.currentTime !== this.lastVideoTime;
     if (hasNewVideoFrame) {
       this.lastVideoTime = this.video.currentTime;
-      const shouldDispatch = !this.workerInFlight && this.adaptive.shouldProcessFrame();
-      if (shouldDispatch) {
+      // Worker 离屏推理不阻塞主线程，仅在空闲时立即派发最新帧，避免人为跳帧导致 FPS 暴跌
+      if (!this.workerInFlight) {
         this.dispatchFrameToWorker(nowMs, vw, vh);
       }
     }
@@ -799,10 +840,11 @@ export class HandTracker {
     if (!worker) return;
 
     const tier = this.adaptive.getTier();
-    const { width: targetW, height: targetH } = computeScaledDimensions(vw, vh, tier.resolutionScale);
+    const effectiveScale = computeEffectiveInferenceScale(vw, tier.resolutionScale, this.delegate);
+    const { width: targetW, height: targetH } = computeScaledDimensions(vw, vh, effectiveScale);
     this.effectiveResLabel =
-      tier.resolutionScale < 0.999
-        ? `${targetW}×${targetH} (${Math.round(tier.resolutionScale * 100)}%)`
+      effectiveScale < 0.999
+        ? `${targetW}×${targetH} (${Math.round(effectiveScale * 100)}%)`
         : `${vw}×${vh}`;
 
     this.workerInFlight = true;
@@ -886,14 +928,15 @@ export class HandTracker {
     }
 
     const tier = this.adaptive.getTier();
-    const { width: targetW, height: targetH } = computeScaledDimensions(vw, vh, tier.resolutionScale);
+    const effectiveScale = computeEffectiveInferenceScale(vw, tier.resolutionScale, this.delegate);
+    const { width: targetW, height: targetH } = computeScaledDimensions(vw, vh, effectiveScale);
     this.effectiveResLabel =
-      tier.resolutionScale < 0.999
-        ? `${targetW}×${targetH} (${Math.round(tier.resolutionScale * 100)}%)`
+      effectiveScale < 0.999
+        ? `${targetW}×${targetH} (${Math.round(effectiveScale * 100)}%)`
         : `${vw}×${vh}`;
 
     let source: HTMLVideoElement | HTMLCanvasElement = this.video;
-    if (tier.resolutionScale < 0.999 && this.sampleCanvas && this.sampleCtx) {
+    if (effectiveScale < 0.999 && this.sampleCanvas && this.sampleCtx) {
       if (this.sampleCanvas.width !== targetW || this.sampleCanvas.height !== targetH) {
         this.sampleCanvas.width = targetW;
         this.sampleCanvas.height = targetH;

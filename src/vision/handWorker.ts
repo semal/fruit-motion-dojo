@@ -28,10 +28,12 @@ async function initHandLandmarkerFromBuffers(
   minConfidence: number,
 ): Promise<'GPU' | 'CPU'> {
   let lastErr: unknown;
-  const offscreenCanvas =
-    typeof OffscreenCanvas !== 'undefined' ? new OffscreenCanvas(1, 1) : undefined;
 
   for (const delegate of ['GPU', 'CPU'] as const) {
+    const offscreenCanvas =
+      delegate === 'GPU' && typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(1, 1)
+        : undefined;
     const loaderBlobUrl = URL.createObjectURL(
       new Blob([wasmLoaderBuffer], { type: 'text/javascript' }),
     );
@@ -49,7 +51,7 @@ async function initHandLandmarkerFromBuffers(
             modelAssetBuffer: new Uint8Array(modelBuffer.slice(0)),
             delegate,
           },
-          canvas: offscreenCanvas,
+          ...(offscreenCanvas ? { canvas: offscreenCanvas } : {}),
           runningMode: 'VIDEO',
           numHands,
           minHandDetectionConfidence: minConfidence,
