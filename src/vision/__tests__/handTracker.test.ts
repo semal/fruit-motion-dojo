@@ -7,7 +7,7 @@ vi.mock('@mediapipe/tasks-vision', () => ({
 }));
 
 import { HandMotionTracker, MAX_PREDICTION_BRIDGE_MS } from '../handMotion';
-import { HandTracker } from '../handTracker';
+import { computeEffectiveInferenceScale, HandTracker } from '../handTracker';
 import { LandmarkLike } from '../projection';
 import { RawHandDetection } from '../workerProtocol';
 
@@ -309,5 +309,15 @@ describe('HandTracker 弱光 / 距离诊断阈值', () => {
     advanceVideo();
     tracker.detect(10_032, VIEW.width, VIEW.height);
     expect(tracker.getDiagnostics().distanceStatus).toBe('none');
+  });
+});
+
+describe('computeEffectiveInferenceScale', () => {
+  it('caps CPU inference width to 320px and GPU inference width to 640px', () => {
+    expect(computeEffectiveInferenceScale(640, 1.0, 'CPU')).toBe(0.5);
+    expect(computeEffectiveInferenceScale(960, 0.75, 'CPU')).toBeCloseTo(320 / 960);
+    expect(computeEffectiveInferenceScale(640, 1.0, 'GPU')).toBe(1.0);
+    expect(computeEffectiveInferenceScale(1280, 1.0, 'GPU')).toBe(0.5);
+    expect(computeEffectiveInferenceScale(640, 0.75, 'GPU')).toBe(0.75);
   });
 });
