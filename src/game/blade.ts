@@ -122,29 +122,44 @@ export class BladeManager {
   }
 
   public detectDualCrossPoint(nowMs: number): { x: number; y: number } | null {
-    const t0 = this.tracks.get('hand-0');
-    const t1 = this.tracks.get('hand-1');
-    if (!t0 || !t1) return null;
-    if (nowMs - t0.lastUpdateMs > 125 || nowMs - t1.lastUpdateMs > 125) return null;
-    if (!t0.isActiveBlade || !t1.isActiveBlade) return null;
+    return this.detectCrossBetweenTracks(['hand-0'], ['hand-1'], nowMs);
+  }
 
-    const p0 = t0.points.filter((p) => nowMs - p.time <= 135);
-    const p1 = t1.points.filter((p) => nowMs - p.time <= 135);
-    if (p0.length < 2 || p1.length < 2) return null;
+  /**
+   * 检测两组刀轨之间的交叉点（用于单人双刀合斩，或双人跨界合璧暴击）。
+   */
+  public detectCrossBetweenTracks(
+    groupA: string[],
+    groupB: string[],
+    nowMs: number,
+  ): { x: number; y: number; trackA?: string; trackB?: string } | null {
+    for (const idA of groupA) {
+      const tA = this.tracks.get(idA);
+      if (!tA || nowMs - tA.lastUpdateMs > 125 || !tA.isActiveBlade) continue;
+      const pA = tA.points.filter((p) => nowMs - p.time <= 135);
+      if (pA.length < 2) continue;
 
-    for (let i = p0.length - 1; i >= 1; i--) {
-      for (let j = p1.length - 1; j >= 1; j--) {
-        const hit = segmentSegmentIntersection(
-          p0[i - 1].x,
-          p0[i - 1].y,
-          p0[i].x,
-          p0[i].y,
-          p1[j - 1].x,
-          p1[j - 1].y,
-          p1[j].x,
-          p1[j].y,
-        );
-        if (hit) return hit;
+      for (const idB of groupB) {
+        const tB = this.tracks.get(idB);
+        if (!tB || nowMs - tB.lastUpdateMs > 125 || !tB.isActiveBlade) continue;
+        const pB = tB.points.filter((p) => nowMs - p.time <= 135);
+        if (pB.length < 2) continue;
+
+        for (let i = pA.length - 1; i >= 1; i--) {
+          for (let j = pB.length - 1; j >= 1; j--) {
+            const hit = segmentSegmentIntersection(
+              pA[i - 1].x,
+              pA[i - 1].y,
+              pA[i].x,
+              pA[i].y,
+              pB[j - 1].x,
+              pB[j - 1].y,
+              pB[j].x,
+              pB[j].y,
+            );
+            if (hit) return { ...hit, trackA: idA, trackB: idB };
+          }
+        }
       }
     }
     return null;

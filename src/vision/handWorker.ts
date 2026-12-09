@@ -108,6 +108,20 @@ scope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     return;
   }
 
+  if (msg.type === 'setNumHands') {
+    try {
+      if (!landmarker) {
+        post({ type: 'error', message: 'Worker 模型尚未就绪，无法切换手数', fatal: false });
+        return;
+      }
+      await landmarker.setOptions({ numHands: msg.numHands });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      post({ type: 'error', message: `切换手数失败: ${message}`, fatal: false });
+    }
+    return;
+  }
+
   if (msg.type === 'frame') {
     const { bitmap, frameId, timestampMs, videoWidth, videoHeight, simulatedDelayMs } = msg;
     try {

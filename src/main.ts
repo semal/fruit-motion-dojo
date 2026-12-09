@@ -326,6 +326,8 @@ function renderProfileModal(profile: PlayerProfile): void {
     profile.bestScores.classic,
     profile.bestScores.arcade,
     profile.bestScores.zen,
+    profile.bestScores.duel_pk ?? 0,
+    profile.bestScores.coop_guard ?? 0,
   );
   profileStatsEl.innerHTML = `
     <div class="stat-box"><div class="stat-val">${profile.totalGames}</div><div class="stat-lbl">总对局数</div></div>
@@ -384,6 +386,10 @@ function updateHud(snap: HudSnapshot): void {
     const meta = MODE_META[snap.mode];
     modeBadgeEl.classList.remove('hidden');
     modeBadgeEl.textContent = meta.name;
+
+    if (snap.dual && snap.mode === 'duel_pk') {
+      scoreEl.textContent = `${snap.dual.p1Score} : ${snap.dual.p2Score}`;
+    }
 
     if (meta.hasLives) {
       livesEl.classList.remove('hidden');

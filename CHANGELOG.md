@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 双人同屏体感模式（HALL-15）
+- **分屏 60 秒 PK**：主菜单新增「双人分屏 PK」，中央竹木分界线，左半屏 P1 冷钢青锋 / 右半屏 P2 绯红烈焰，对称水果波次、独立计分与连击，60 秒结算胜负与 MVP。
+- **双人合作守护**：共享 5 条生命，协同切果与弹飞炸弹；两人刀光跨界交汇触发强化「双人合璧暴击」(+12)。
+- **识别层按需 4 手**：双人模式动态切换 `numHands: 4` 并按 X 半区归属 P1/P2；单人模式保持 `numHands: 2` 零额外算力。
+- **单测**：新增 `src/game/__tests__/dualPlay.test.ts` 覆盖半区归属、对称波次与 PK 结算。
+
 ### 模型离线缓存、国内弱网优化与 PWA 离线畅玩（HALL-10）
 - **持久化浏览器缓存（Cache Storage）**：新增 `src/vision/modelCache.ts`、`src/vision/modelConfig.ts` 与 `src/vision/modelLoader.ts`，统一缓存 MediaPipe WASM 引导脚本、WASM 二进制与 `hand_landmarker.task` 至 `fruit-dojo-models-v1`，二次刷新直接零拷贝转移至 Worker/主线程秒级初始化（< 1.5s）。
 - **真实字节下载进度与多源回退**：采用 `ReadableStream` 统计真实下载百分比与 MB 进度，展示独立下载进度浮层与失败重试面板（支持重试、一键切换加载源、随时取消回退鼠标模式）；单源超时、停滞或遇到 SPA HTML 200 回退页时自动切换本地自托管 / `npmmirror` / `jsDelivr` / `unpkg` 镜像链。

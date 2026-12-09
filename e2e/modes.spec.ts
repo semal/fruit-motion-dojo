@@ -89,6 +89,8 @@ test.describe('P0 · 三模式开局与 HUD', () => {
       'start_classic',
       'start_arcade',
       'start_zen',
+      'start_duel_pk',
+      'start_coop_guard',
     ]);
   });
 });

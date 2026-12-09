@@ -1,6 +1,7 @@
 import { MODE_META } from '../config/gameConfig';
+import { buildSymmetricSpawnXs } from './dualPlay';
 import { FRUIT_SPECS, NORMAL_FRUITS } from './fruits';
-import { FruitEntity, FruitKind, GameMode } from './types';
+import { FruitEntity, FruitKind, GameMode, PlayerSide } from './types';
 
 export class WaveSpawner {
   private nextId = 1;
@@ -37,7 +38,7 @@ export class WaveSpawner {
       return spawned;
     }
 
-    if (isFrenzy) {
+    if (isFrenzy && mode !== 'duel_pk') {
       this.frenzyTick -= dt;
       if (this.frenzyTick <= 0) {
         this.frenzyTick = 0.22;
@@ -52,6 +53,13 @@ export class WaveSpawner {
       return spawned;
     }
 
+    if (mode === 'duel_pk') {
+      spawned.push(...this.spawnDuelSymmetricWave(width, height, nowMs));
+      const difficulty = Math.min(1, this.elapsedSec / 75);
+      this.waveCooldown = Math.max(0.9, 1.55 - difficulty * 0.55) + Math.random() * 0.35;
+      return spawned;
+    }
+
     const modeMeta = MODE_META[mode];
     const difficulty = Math.min(1, this.elapsedSec / 75);
     const minCount = 1 + Math.floor(difficulty * 2);
@@ -60,7 +68,7 @@ export class WaveSpawner {
 
     const bombChance = !modeMeta.hasBombs
       ? 0
-      : mode === 'classic'
+      : mode === 'classic' || mode === 'coop_guard'
         ? 0.14 + difficulty * 0.14
         : 0.11 + difficulty * 0.1;
     let bombsInWave = 0;
@@ -89,9 +97,93 @@ export class WaveSpawner {
       spawned.push(this.createBottomLaunchEntity(kind, width, height, i, count, nowMs));
     }
 
-    const baseInterval = mode === 'classic' ? 1.92 : 1.5;
+    const baseInterval = mode === 'classic' || mode === 'coop_guard' ? 1.92 : 1.5;
     this.waveCooldown = Math.max(0.85, baseInterval - difficulty * 0.7) + Math.random() * 0.42;
     return spawned;
+  }
+
+  /**
+   * 双人 PK：左右半区抛射对称水果波次（同种、同高度、X 镜像）。
+   */
+  public spawnDuelSymmetricWave(
+    width: number,
+    height: number,
+    nowMs: number,
+    rng: () => number = Math.random,
+  ): FruitEntity[] {
+    const difficulty = Math.min(1, this.elapsedSec / 75);
+    const pairCount = 1 + Math.floor(difficulty * 2) + (rng() < 0.35 ? 1 : 0);
+    const count = Math.min(3, Math.max(1, pairCount));
+    const pairs = buildSymmetricSpawnXs(width, count, rng);
+    const spawned: FruitEntity[] = [];
+
+    const bombChance = 0.1 + difficulty * 0.1;
+    let bombsInWave = 0;
+
+    for (let i = 0; i < pairs.length; i++) {
+      let kind: FruitKind;
+      if (bombsInWave < 1 && this.elapsedSec > 4 && rng() < bombChance) {
+        kind = 'bomb';
+        bombsInWave++;
+      } else if (this.specialCooldown <= 0 && rng() < 0.32) {
+        const roll = rng();
+        if (roll < 0.4) kind = 'frost_banana';
+        else if (roll < 0.75) kind = 'golden_star';
+        else kind = 'pomegranate';
+        this.specialCooldown = 14 + rng() * 8;
+      } else {
+        kind = NORMAL_FRUITS[Math.floor(rng() * NORMAL_FRUITS.length)];
+      }
+
+      const apexFrac = 0.14 + rng() * 0.25;
+      const yJitter = rng() * 50;
+      spawned.push(
+        this.createSideLockedEntity(kind, pairs[i].p1X, width, height, 'p1', nowMs, apexFrac, yJitter),
+      );
+      spawned.push(
+        this.createSideLockedEntity(kind, pairs[i].p2X, width, height, 'p2', nowMs, apexFrac, yJitter),
+      );
+    }
+
+    return spawned;
+  }
+
+  private createSideLockedEntity(
+    kind: FruitKind,
+    x: number,
+    width: number,
+    height: number,
+    side: PlayerSide,
+    nowMs: number,
+    apexFrac: number,
+    yJitter: number,
+  ): FruitEntity {
+    const spec = FRUIT_SPECS[kind];
+    const gravity = this.getGravity(height);
+    const y = height + spec.radius + 10 + yJitter;
+    const apexY = height * apexFrac;
+    const riseDist = Math.max(220, y - apexY);
+    const vy = -Math.sqrt(2 * gravity * riseDist);
+
+    const half = width * 0.5;
+    const laneCenter = side === 'p1' ? half * 0.5 : half * 1.5;
+    const centerBias = (laneCenter - x) * 0.22;
+    const vx = centerBias;
+
+    return {
+      id: this.nextId++,
+      kind,
+      x,
+      y,
+      vx,
+      vy,
+      radius: spec.radius * Math.min(1.12, Math.max(0.82, Math.min(width, height) / 760)),
+      rotation: Math.random() * Math.PI * 2,
+      angularVelocity: (side === 'p1' ? -1 : 1) * (1.5 + Math.random() * 2.6),
+      hasEnteredScreen: false,
+      spawnTime: nowMs,
+      side,
+    };
   }
 
   private createBottomLaunchEntity(

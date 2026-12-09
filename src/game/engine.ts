@@ -3,6 +3,16 @@ import { MODE_META, SENSITIVITY_PROFILES } from '../config/gameConfig';
 import { CalibrationGuide } from '../vision/calibration';
 import { HandTracker } from '../vision/handTracker';
 import { ActiveSliceSegment, BladeManager, segmentCircleIntersect } from './blade';
+import {
+  assignPlayerSide,
+  COOP_MAX_LIVES,
+  createEmptyDualStats,
+  DualPlayerStats,
+  DUAL_UNION_CRIT_BONUS,
+  isDualMode,
+  needsFourHands,
+  settleDuelPk,
+} from './dualPlay';
 import { FRUIT_SPECS } from './fruits';
 import { GameRenderer } from './renderer';
 import { WaveSpawner } from './spawner';
@@ -24,6 +34,7 @@ import {
   JuiceStain,
   MenuTarget,
   PlayerProfile,
+  PlayerSide,
   RunSummary,
   Shockwave,
   SlicedHalf,
@@ -36,6 +47,7 @@ interface ComboBucket {
   lastHitMs: number;
   x: number;
   y: number;
+  side?: PlayerSide;
 }
 
 const CLASSIC_MAX_LIVES = 3;
@@ -84,6 +96,11 @@ export class GameEngine {
   private maxPomegranateHits = 0;
   private comboHeat = 0;
   private runSummary: RunSummary | null = null;
+
+  private dualP1 = createEmptyDualStats();
+  private dualP2 = createEmptyDualStats();
+  private unionCritCount = 0;
+  private handSideByTrack = new Map<string, PlayerSide>();
 
   private frostRemaining = 0;
   private frenzyRemaining = 0;
@@ -214,6 +231,8 @@ export class GameEngine {
     this.fruits = [];
     this.pendingAction = null;
     this.blades.clearAll();
+    this.handSideByTrack.clear();
+    void this.tracker.setNumHands(2);
     this.setupMenuTargets();
     this.pushHud(true);
   }
@@ -249,18 +268,20 @@ export class GameEngine {
   }
 
   private setupMenuTargets(): void {
-    const cy = Math.max(this.height * 0.54, 295);
-    const spread = Math.min(260, this.width * 0.27);
-    const r = Math.min(50, Math.max(36, Math.min(this.width, this.height) * 0.066));
+    const cyTop = Math.max(this.height * 0.48, 255);
+    const cyBot = Math.max(this.height * 0.68, 390);
+    const spreadTop = Math.min(260, this.width * 0.27);
+    const spreadBot = Math.min(200, this.width * 0.22);
+    const r = Math.min(48, Math.max(34, Math.min(this.width, this.height) * 0.06));
     this.menuTargets = [
       {
         id: 'start_classic',
         label: '经典模式',
         sublabel: '3 命 · 躲避或握拳弹飞炸弹',
         kind: 'watermelon',
-        x: this.width * 0.5 - spread,
-        y: cy,
-        baseY: cy,
+        x: this.width * 0.5 - spreadTop,
+        y: cyTop,
+        baseY: cyTop,
         radius: r,
         rotation: 0,
         ringColor: '#4ade80',
@@ -272,8 +293,8 @@ export class GameEngine {
         sublabel: '限时冲分 · 道具石榴全开',
         kind: 'golden_star',
         x: this.width * 0.5,
-        y: cy,
-        baseY: cy,
+        y: cyTop,
+        baseY: cyTop,
         radius: r,
         rotation: 0,
         ringColor: '#ffd166',
@@ -284,12 +305,38 @@ export class GameEngine {
         label: '90秒禅意',
         sublabel: '零炸弹纯享连击 · 舒压练手',
         kind: 'kiwi',
-        x: this.width * 0.5 + spread,
-        y: cy,
-        baseY: cy,
+        x: this.width * 0.5 + spreadTop,
+        y: cyTop,
+        baseY: cyTop,
         radius: r,
         rotation: 0,
         ringColor: '#80ed99',
+        sliced: false,
+      },
+      {
+        id: 'start_duel_pk',
+        label: '双人分屏 PK',
+        sublabel: '左右半区 · 60 秒对决',
+        kind: 'pineapple',
+        x: this.width * 0.5 - spreadBot,
+        y: cyBot,
+        baseY: cyBot,
+        radius: r,
+        rotation: 0,
+        ringColor: '#7dd3fc',
+        sliced: false,
+      },
+      {
+        id: 'start_coop_guard',
+        label: '双人合作守护',
+        sublabel: '共享 5 命 · 合璧暴击',
+        kind: 'strawberry',
+        x: this.width * 0.5 + spreadBot,
+        y: cyBot,
+        baseY: cyBot,
+        radius: r,
+        rotation: 0,
+        ringColor: '#ff6b6b',
         sliced: false,
       },
     ];
@@ -333,7 +380,7 @@ export class GameEngine {
     this.mode = mode;
     this.state = 'playing';
     this.score = 0;
-    this.lives = CLASSIC_MAX_LIVES;
+    this.lives = mode === 'coop_guard' ? COOP_MAX_LIVES : CLASSIC_MAX_LIVES;
     this.timeLeft = MODE_META[mode].durationSec;
     this.maxCombo = 0;
     this.slicedCount = 0;
@@ -342,6 +389,10 @@ export class GameEngine {
     this.maxPomegranateHits = 0;
     this.comboHeat = 0;
     this.runSummary = null;
+    this.dualP1 = createEmptyDualStats();
+    this.dualP2 = createEmptyDualStats();
+    this.unionCritCount = 0;
+    this.handSideByTrack.clear();
     this.frostRemaining = 0;
     this.frenzyRemaining = 0;
     this.fruits = [];
@@ -349,6 +400,7 @@ export class GameEngine {
     this.comboBuckets.clear();
     this.lastHandSliceTime.clear();
     this.spawner.reset();
+    void this.tracker.setNumHands(needsFourHands(mode) ? 4 : 2);
     this.sound.playStart();
     this.pushHud(true);
   }
@@ -356,6 +408,14 @@ export class GameEngine {
   private endGame(): void {
     if (this.state === 'gameover') return;
     this.state = 'gameover';
+
+    if (this.mode === 'duel_pk') {
+      this.score = this.dualP1.score + this.dualP2.score;
+      this.slicedCount = this.dualP1.slicedCount + this.dualP2.slicedCount;
+      this.maxCombo = Math.max(this.dualP1.maxCombo, this.dualP2.maxCombo);
+      this.deflectedCount = this.dualP1.deflectedCount + this.dualP2.deflectedCount;
+      this.crossSlashCount = this.dualP1.crossSlashCount + this.dualP2.crossSlashCount;
+    }
 
     const { updated, isNewBest, newlyUnlocked } = recordRunAndEvaluateAchievements(this.profile, {
       mode: this.mode,
@@ -375,6 +435,9 @@ export class GameEngine {
       this.callbacks.onAchievementUnlocked?.(newlyUnlocked);
     }
 
+    const duel =
+      this.mode === 'duel_pk' ? settleDuelPk(this.dualP1, this.dualP2) : undefined;
+
     this.runSummary = {
       mode: this.mode,
       score: this.score,
@@ -386,12 +449,26 @@ export class GameEngine {
       deflectedCount: this.deflectedCount,
       crossSlashCount: this.crossSlashCount,
       newlyUnlocked,
+      duel: duel
+        ? {
+            winner: duel.winner,
+            mvpSide: duel.mvpSide,
+            mvpReason: duel.mvpReason,
+            p1: { ...duel.p1 },
+            p2: { ...duel.p2 },
+          }
+        : undefined,
+      coop:
+        this.mode === 'coop_guard'
+          ? { sharedLivesLeft: this.lives, unionCritCount: this.unionCritCount }
+          : undefined,
     };
 
     this.frostRemaining = 0;
     this.frenzyRemaining = 0;
     this.fruits = [];
     this.comboBuckets.clear();
+    void this.tracker.setNumHands(2);
     this.setupGameOverTargets();
     this.pushHud(true);
   }
@@ -522,14 +599,17 @@ export class GameEngine {
 
     this.timeSec += rawDt;
 
-    // 1. 体感识别与像素对齐映射
-    this.hands = this.tracker.detect(nowMs, this.width, this.height);
+    // 1. 体感识别与像素对齐映射（双人模式按 X 半区标注归属）
+    this.hands = this.annotateHandOwners(this.tracker.detect(nowMs, this.width, this.height));
+    if (this.pointerDown) {
+      this.handSideByTrack.set('mouse', assignPlayerSide(this.pointerX, this.width));
+    }
     const activeSegments: ActiveSliceSegment[] = [];
 
     for (const hand of this.hands) {
       if (hand.gesture === 'fist') {
         this.blades.clearTrack(hand.id);
-        this.handleFistShield(hand.x, hand.y);
+        this.handleFistShield(hand.x, hand.y, hand.owner ?? null);
       } else {
         const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
         if (seg) {
@@ -571,17 +651,9 @@ export class GameEngine {
       }
     }
 
-    // 双手交叉十字斩检测
+    // 双手交叉 / 双人跨界合璧暴击
     if (this.state === 'playing' && nowMs - this.lastCrossSlashMs > 1200) {
-      const crossPt = this.blades.detectDualCrossPoint(nowMs);
-      if (crossPt && this.fruits.length > 0) {
-        const nearby = this.fruits.filter(
-          (f) => f.kind !== 'bomb' && !f.multiSliceActive && Math.hypot(f.x - crossPt.x, f.y - crossPt.y) < 175,
-        );
-        if (nearby.length > 0) {
-          this.triggerCrossSlash(crossPt.x, crossPt.y, nearby, nowMs);
-        }
-      }
+      this.tryTriggerCrossOrUnionCrit(nowMs);
     }
 
     // Buff 倒计时 & 时间缩放（石榴连切优先极慢动作，其次冰霜慢动作）
@@ -672,7 +744,59 @@ export class GameEngine {
       hands: this.hands,
       comboHeat: this.comboHeat,
       calibration: this.calibration.getSnapshot(),
+      dualHud:
+        this.state === 'playing' || this.state === 'paused'
+          ? isDualMode(this.mode)
+            ? {
+                p1Score: this.mode === 'duel_pk' ? this.dualP1.score : this.score,
+                p2Score: this.mode === 'duel_pk' ? this.dualP2.score : this.score,
+                p1Combo: this.mode === 'duel_pk' ? this.dualP1.maxCombo : this.maxCombo,
+                p2Combo: this.mode === 'duel_pk' ? this.dualP2.maxCombo : this.maxCombo,
+                showDivider: this.mode === 'duel_pk',
+                unionCritCount: this.unionCritCount,
+              }
+            : null
+          : null,
+      handSideByTrack: this.handSideByTrack,
     });
+  }
+
+  private tryTriggerCrossOrUnionCrit(nowMs: number): void {
+    if (this.mode === 'coop_guard') {
+      const p1Tracks = [...this.handSideByTrack.entries()]
+        .filter(([, side]) => side === 'p1')
+        .map(([id]) => id);
+      const p2Tracks = [...this.handSideByTrack.entries()]
+        .filter(([, side]) => side === 'p2')
+        .map(([id]) => id);
+      const crossPt = this.blades.detectCrossBetweenTracks(p1Tracks, p2Tracks, nowMs);
+      if (!crossPt || this.fruits.length === 0) return;
+      const nearby = this.fruits.filter(
+        (f) =>
+          f.kind !== 'bomb' &&
+          !f.multiSliceActive &&
+          Math.hypot(f.x - crossPt.x, f.y - crossPt.y) < 210,
+      );
+      if (nearby.length > 0) {
+        this.triggerUnionCrit(crossPt.x, crossPt.y, nearby, nowMs);
+      }
+      return;
+    }
+
+    if (this.mode === 'duel_pk') return;
+
+    const crossPt = this.blades.detectDualCrossPoint(nowMs);
+    if (crossPt && this.fruits.length > 0) {
+      const nearby = this.fruits.filter(
+        (f) =>
+          f.kind !== 'bomb' &&
+          !f.multiSliceActive &&
+          Math.hypot(f.x - crossPt.x, f.y - crossPt.y) < 175,
+      );
+      if (nearby.length > 0) {
+        this.triggerCrossSlash(crossPt.x, crossPt.y, nearby, nowMs);
+      }
+    }
   }
 
   private processMenuSlices(segments: ActiveSliceSegment[]): void {
@@ -702,6 +826,10 @@ export class GameEngine {
         this.startGame('arcade');
       } else if (target.id === 'start_zen') {
         this.startGame('zen');
+      } else if (target.id === 'start_duel_pk') {
+        this.startGame('duel_pk');
+      } else if (target.id === 'start_coop_guard') {
+        this.startGame('coop_guard');
       } else if (target.id === 'restart') {
         this.startGame(this.mode);
       } else if (target.id === 'back_menu') {
@@ -710,12 +838,52 @@ export class GameEngine {
     };
   }
 
+  private annotateHandOwners(hands: TrackedHand[]): TrackedHand[] {
+    this.handSideByTrack.clear();
+    return hands.map((hand) => {
+      const owner = assignPlayerSide(hand.x, this.width);
+      this.handSideByTrack.set(hand.id, owner);
+      return { ...hand, owner };
+    });
+  }
+
+  private resolveTrackSide(trackId: string, fallbackX?: number): PlayerSide | null {
+    if (trackId === 'mouse' && fallbackX !== undefined) {
+      return assignPlayerSide(fallbackX, this.width);
+    }
+    return this.handSideByTrack.get(trackId) ?? null;
+  }
+
+  private dualStats(side: PlayerSide): DualPlayerStats {
+    return side === 'p1' ? this.dualP1 : this.dualP2;
+  }
+
+  private addScore(points: number, side: PlayerSide | null): void {
+    if (this.mode === 'duel_pk' && side) {
+      this.dualStats(side).score = Math.max(0, this.dualStats(side).score + points);
+      this.score = this.dualP1.score + this.dualP2.score;
+      return;
+    }
+    this.score = Math.max(0, this.score + points);
+  }
+
   private processPlayingSlices(segments: ActiveSliceSegment[], nowMs: number): void {
     const slicedIds = new Set<number>();
 
     for (const seg of segments) {
+      const trackSide = this.resolveTrackSide(
+        seg.trackId,
+        seg.trackId === 'mouse' ? (seg.x1 + seg.x2) * 0.5 : undefined,
+      );
+
       for (const fruit of this.fruits) {
         if (slicedIds.has(fruit.id) || fruit.deflected) continue;
+
+        // PK 分屏：只能切自己半区水果
+        if (this.mode === 'duel_pk' && fruit.side && trackSide && fruit.side !== trackSide) {
+          continue;
+        }
+
         const hitRadius = fruit.kind === 'bomb' ? fruit.radius * 0.88 : fruit.radius * 1.1;
         if (!segmentCircleIntersect(seg.x1, seg.y1, seg.x2, seg.y2, fruit.x, fruit.y, hitRadius)) {
           continue;
@@ -723,13 +891,13 @@ export class GameEngine {
 
         if (fruit.kind === 'bomb') {
           slicedIds.add(fruit.id);
-          this.handleBombHit(fruit);
+          this.handleBombHit(fruit, trackSide ?? fruit.side ?? null);
           if (this.state !== 'playing') return;
         } else if (fruit.kind === 'pomegranate') {
-          this.handlePomegranateSlash(fruit, seg, nowMs);
+          this.handlePomegranateSlash(fruit, seg, nowMs, trackSide);
         } else {
           slicedIds.add(fruit.id);
-          this.handleFruitSliced(fruit, seg, nowMs);
+          this.handleFruitSliced(fruit, seg, nowMs, trackSide);
         }
       }
     }
@@ -739,7 +907,12 @@ export class GameEngine {
     }
   }
 
-  private handlePomegranateSlash(fruit: FruitEntity, seg: ActiveSliceSegment, nowMs: number): void {
+  private handlePomegranateSlash(
+    fruit: FruitEntity,
+    seg: ActiveSliceSegment,
+    nowMs: number,
+    side: PlayerSide | null,
+  ): void {
     if (fruit.lastMultiHitMs && nowMs - fruit.lastMultiHitMs < 65) {
       return;
     }
@@ -758,7 +931,7 @@ export class GameEngine {
 
     const hits = fruit.multiSliceHits;
     this.maxPomegranateHits = Math.max(this.maxPomegranateHits, hits);
-    this.score += 2;
+    this.addScore(2, side ?? fruit.side ?? null);
     this.sound.playPomegranateHit(hits);
     this.shakeMag = Math.max(this.shakeMag, 6 + Math.min(8, hits * 0.5));
     this.spawnSparks(fruit.x, fruit.y, hits % 2 === 0 ? '#ffd60a' : '#ff4d6d', 10);
@@ -772,8 +945,12 @@ export class GameEngine {
   private detonatePomegranate(fruit: FruitEntity): void {
     const hits = fruit.multiSliceHits ?? 1;
     const bonus = hits;
-    this.score += bonus;
-    this.slicedCount++;
+    this.addScore(bonus, fruit.side ?? null);
+    if (this.mode === 'duel_pk' && fruit.side) {
+      this.dualStats(fruit.side).slicedCount++;
+    } else {
+      this.slicedCount++;
+    }
     this.sound.playPomegranateBurst();
     this.flashColor = '#ffccd5';
     this.flashAlpha = 0.52;
@@ -792,25 +969,36 @@ export class GameEngine {
     this.pushHud(true);
   }
 
-  private handleFruitSliced(fruit: FruitEntity, seg: ActiveSliceSegment, nowMs: number): void {
+  private handleFruitSliced(
+    fruit: FruitEntity,
+    seg: ActiveSliceSegment,
+    nowMs: number,
+    side: PlayerSide | null,
+  ): void {
     const spec = FRUIT_SPECS[fruit.kind];
-    const mult = this.frenzyRemaining > 0 ? 2 : 1;
+    const mult = this.frenzyRemaining > 0 && this.mode !== 'duel_pk' ? 2 : 1;
     const gained = spec.points * mult;
+    const creditSide = side ?? fruit.side ?? null;
 
-    this.score += gained;
-    this.slicedCount++;
+    this.addScore(gained, creditSide);
+    if (this.mode === 'duel_pk' && creditSide) {
+      this.dualStats(creditSide).slicedCount++;
+    } else {
+      this.slicedCount++;
+    }
 
     this.spawnSlicedFruitFx(fruit.kind, fruit.x, fruit.y, fruit.radius, fruit.rotation, seg.angle, fruit.vx, fruit.vy);
 
     let bucket = this.comboBuckets.get(seg.trackId);
     if (!bucket || nowMs - bucket.lastHitMs > 200) {
-      bucket = { count: 0, lastHitMs: nowMs, x: fruit.x, y: fruit.y };
+      bucket = { count: 0, lastHitMs: nowMs, x: fruit.x, y: fruit.y, side: creditSide ?? undefined };
       this.comboBuckets.set(seg.trackId, bucket);
     }
     bucket.count++;
     bucket.lastHitMs = nowMs;
     bucket.x = fruit.x;
     bucket.y = fruit.y;
+    bucket.side = creditSide ?? bucket.side;
     this.comboHeat = Math.min(5, this.comboHeat + 0.9);
     this.sound.playSlice(bucket.count);
 
@@ -818,8 +1006,8 @@ export class GameEngine {
       this.frostRemaining = 5.5;
       this.sound.playFrost();
       this.spawnShockwave(fruit.x, fruit.y, 260, '#72efdd', 5);
-      this.spawnText(fruit.x, fruit.y - 20, '❄️ 冰霜子弹时间!', '水果减速 5.5 秒', '#a8f9ff', 1.15);
-    } else if (fruit.kind === 'golden_star') {
+      this.spawnText(fruit.x, fruit.y - 20, '❄️ 冰霜慢动作!', '水果减速 5.5 秒', '#a8f9ff', 1.15);
+    } else if (fruit.kind === 'golden_star' && this.mode !== 'duel_pk') {
       this.frenzyRemaining = 5.5;
       this.sound.playFrenzy();
       this.spawnShockwave(fruit.x, fruit.y, 290, '#ffd60a', 6);
@@ -828,14 +1016,14 @@ export class GameEngine {
       this.spawnText(fruit.x, fruit.y - 16, `+${gained}`, undefined, '#ffe28a', 0.8);
     }
 
-    if (seg.trackId === 'hand-0' || seg.trackId === 'hand-1') {
+    if (!isDualMode(this.mode) && (seg.trackId === 'hand-0' || seg.trackId === 'hand-1')) {
       this.lastHandSliceTime.set(seg.trackId, nowMs);
       const otherId = seg.trackId === 'hand-0' ? 'hand-1' : 'hand-0';
       const otherTime = this.lastHandSliceTime.get(otherId) ?? 0;
       if (nowMs - otherTime <= 220 && nowMs - this.lastCrossSlashMs > 1200) {
         this.lastCrossSlashMs = nowMs;
         this.crossSlashCount++;
-        this.score += 5;
+        this.addScore(5, null);
         this.sound.playCrossSlash();
         this.spawnShockwave(fruit.x, fruit.y, 220, '#ffd60a', 5);
         this.spawnText(fruit.x, fruit.y - 45, '⚔️ 双刀合斩 +5!', '双手齐鸣暴击', '#ffd60a', 1.25);
@@ -858,23 +1046,58 @@ export class GameEngine {
     const cutIds = new Set<number>();
     for (const f of targets) {
       cutIds.add(f.id);
-      this.score += FRUIT_SPECS[f.kind].points * (this.frenzyRemaining > 0 ? 2 : 1);
+      this.addScore(FRUIT_SPECS[f.kind].points * (this.frenzyRemaining > 0 ? 2 : 1), null);
       this.slicedCount++;
       this.spawnSlicedFruitFx(f.kind, f.x, f.y, f.radius, f.rotation, Math.PI / 4, f.vx, f.vy);
     }
     this.fruits = this.fruits.filter((f) => !cutIds.has(f.id));
 
-    this.score += 5;
+    this.addScore(5, null);
     this.spawnText(cx, cy - 28, '⚔️ 十字合斩 +5!', `剑气斩裂 ${targets.length} 个水果`, '#ffe28a', 1.3);
     this.pushHud(true);
   }
 
-  private handleFistShield(hx: number, hy: number): void {
+  private triggerUnionCrit(cx: number, cy: number, targets: FruitEntity[], nowMs: number): void {
+    this.lastCrossSlashMs = nowMs;
+    this.unionCritCount++;
+    this.crossSlashCount++;
+    this.sound.playCrossSlash();
+    this.spawnShockwave(cx, cy, 340, '#ff6b6b', 9);
+    this.spawnShockwave(cx, cy, 220, '#7dd3fc', 5);
+    this.flashColor = '#ffd6e0';
+    this.flashAlpha = 0.36;
+    this.shakeMag = Math.max(this.shakeMag, 14);
+
+    const cutIds = new Set<number>();
+    for (const f of targets) {
+      cutIds.add(f.id);
+      this.addScore(FRUIT_SPECS[f.kind].points * (this.frenzyRemaining > 0 ? 2 : 1), null);
+      this.slicedCount++;
+      this.spawnSlicedFruitFx(f.kind, f.x, f.y, f.radius, f.rotation, Math.PI / 4, f.vx, f.vy);
+    }
+    this.fruits = this.fruits.filter((f) => !cutIds.has(f.id));
+
+    this.addScore(DUAL_UNION_CRIT_BONUS, null);
+    this.spawnText(
+      cx,
+      cy - 28,
+      `⚔️ 双人合璧暴击 +${DUAL_UNION_CRIT_BONUS}!`,
+      `跨界刀光交汇 · 斩裂 ${targets.length} 果`,
+      '#ff8fab',
+      1.4,
+    );
+    this.pushHud(true);
+  }
+
+  private handleFistShield(hx: number, hy: number, side: PlayerSide | null = null): void {
     if (this.state !== 'playing') return;
     const shieldR = Math.max(50, Math.min(78, Math.min(this.width, this.height) * 0.095));
+    const creditSide = side ?? assignPlayerSide(hx, this.width);
 
     for (const f of this.fruits) {
       if (f.kind !== 'bomb' || f.deflected) continue;
+      if (this.mode === 'duel_pk' && f.side && f.side !== creditSide) continue;
+
       const dx = f.x - hx;
       const dy = f.y - hy;
       const dist = Math.hypot(dx, dy);
@@ -886,8 +1109,12 @@ export class GameEngine {
         f.vy = ny * 980 - 320;
         f.angularVelocity = 16;
 
-        this.deflectedCount++;
-        this.score += 2;
+        if (this.mode === 'duel_pk') {
+          this.dualStats(creditSide).deflectedCount++;
+        } else {
+          this.deflectedCount++;
+        }
+        this.addScore(2, this.mode === 'duel_pk' ? creditSide : null);
 
         this.sound.playParry();
         this.shakeMag = Math.max(this.shakeMag, 9);
@@ -899,7 +1126,7 @@ export class GameEngine {
     }
   }
 
-  private handleBombHit(bomb: FruitEntity): void {
+  private handleBombHit(bomb: FruitEntity, side: PlayerSide | null): void {
     this.sound.playExplosion();
     this.flashColor = '#ffffff';
     this.flashAlpha = 0.85;
@@ -907,11 +1134,25 @@ export class GameEngine {
     this.spawnShockwave(bomb.x, bomb.y, 340, '#ff4d4f', 9);
     this.spawnSparks(bomb.x, bomb.y, '#ff6b35', 38);
 
-    if (this.mode === 'classic') {
-      this.spawnText(bomb.x, bomb.y, '💥 切到炸弹!', '提示：握拳可弹飞炸弹', '#ff6b6b', 1.3);
-      this.endGame();
+    if (this.mode === 'classic' || this.mode === 'coop_guard') {
+      if (this.mode === 'coop_guard') {
+        this.lives = Math.max(0, this.lives - 1);
+        this.spawnText(bomb.x, bomb.y, '💥 切到炸弹 -1 命!', '握拳可弹飞 · 共守道场', '#ff6b6b', 1.25);
+        this.pushHud(true);
+        if (this.lives <= 0) {
+          this.endGame();
+        }
+      } else {
+        this.spawnText(bomb.x, bomb.y, '💥 切到炸弹!', '提示：握拳可弹飞炸弹', '#ff6b6b', 1.3);
+        this.endGame();
+      }
+    } else if (this.mode === 'duel_pk') {
+      const credit = side ?? bomb.side ?? 'p1';
+      this.addScore(-5, credit);
+      this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', `${credit === 'p1' ? 'P1' : 'P2'} 握拳可弹飞`, '#ff6b6b', 1.15);
+      this.pushHud(true);
     } else {
-      this.score = Math.max(0, this.score - 5);
+      this.addScore(-5, null);
       this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', '握拳可弹飞炸弹！', '#ff6b6b', 1.2);
       this.pushHud(true);
     }
@@ -922,8 +1163,13 @@ export class GameEngine {
       if (nowMs - b.lastHitMs > 205) {
         if (b.count >= 3) {
           const bonus = b.count;
-          this.score += bonus;
-          this.maxCombo = Math.max(this.maxCombo, b.count);
+          this.addScore(bonus, this.mode === 'duel_pk' ? b.side ?? null : null);
+          if (this.mode === 'duel_pk' && b.side) {
+            this.dualStats(b.side).maxCombo = Math.max(this.dualStats(b.side).maxCombo, b.count);
+            this.maxCombo = Math.max(this.dualP1.maxCombo, this.dualP2.maxCombo);
+          } else {
+            this.maxCombo = Math.max(this.maxCombo, b.count);
+          }
           this.sound.playCombo(b.count);
           this.spawnShockwave(b.x, b.y, 150 + b.count * 18, '#ffd166', 4);
           this.spawnText(
@@ -1091,7 +1337,7 @@ export class GameEngine {
         const isNormalFruit = f.kind !== 'bomb' && !FRUIT_SPECS[f.kind].isSpecial;
         if (
           this.state === 'playing' &&
-          this.mode === 'classic' &&
+          (this.mode === 'classic' || this.mode === 'coop_guard') &&
           isNormalFruit &&
           f.hasEnteredScreen &&
           this.frenzyRemaining <= 0
@@ -1178,22 +1424,42 @@ export class GameEngine {
     }
 
     const activePom = this.fruits.find((f) => f.multiSliceActive);
+    const displayScore =
+      this.mode === 'duel_pk' ? this.dualP1.score + this.dualP2.score : this.score;
     this.callbacks.onHudUpdate({
       state: this.state,
       mode: this.mode,
-      score: this.score,
-      bestScore: Math.max(this.score, this.profile.bestScores[this.mode] ?? 0),
+      score: displayScore,
+      bestScore: Math.max(displayScore, this.profile.bestScores[this.mode] ?? 0),
       lives: this.lives,
-      maxLives: CLASSIC_MAX_LIVES,
+      maxLives: this.mode === 'coop_guard' ? COOP_MAX_LIVES : CLASSIC_MAX_LIVES,
       timeLeft: this.timeLeft,
       frostRemaining: this.frostRemaining,
       frenzyRemaining: this.frenzyRemaining,
       pomegranateHits: activePom?.multiSliceHits ?? 0,
-      maxCombo: this.maxCombo,
-      slicedCount: this.slicedCount,
-      deflectedCount: this.deflectedCount,
+      maxCombo:
+        this.mode === 'duel_pk'
+          ? Math.max(this.dualP1.maxCombo, this.dualP2.maxCombo)
+          : this.maxCombo,
+      slicedCount:
+        this.mode === 'duel_pk'
+          ? this.dualP1.slicedCount + this.dualP2.slicedCount
+          : this.slicedCount,
+      deflectedCount:
+        this.mode === 'duel_pk'
+          ? this.dualP1.deflectedCount + this.dualP2.deflectedCount
+          : this.deflectedCount,
       diagnostics: this.tracker.getDiagnostics(),
       calibration: this.calibration.getSnapshot(),
+      dual: isDualMode(this.mode)
+        ? {
+            p1Score: this.mode === 'duel_pk' ? this.dualP1.score : this.score,
+            p2Score: this.mode === 'duel_pk' ? this.dualP2.score : this.score,
+            p1Combo: this.mode === 'duel_pk' ? this.dualP1.maxCombo : this.maxCombo,
+            p2Combo: this.mode === 'duel_pk' ? this.dualP2.maxCombo : this.maxCombo,
+            unionCritCount: this.unionCritCount,
+          }
+        : undefined,
     });
   }
 }

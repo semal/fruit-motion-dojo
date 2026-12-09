@@ -1,6 +1,8 @@
 export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
 
-export type GameMode = 'classic' | 'arcade' | 'zen';
+export type GameMode = 'classic' | 'arcade' | 'zen' | 'duel_pk' | 'coop_guard';
+
+export type PlayerSide = 'p1' | 'p2';
 
 export type BgMode = 'blend' | 'wood' | 'camera';
 
@@ -35,7 +37,7 @@ export interface NormalizedPoint {
 }
 
 export interface TrackedHand {
-  id: string; // 'hand-0' | 'hand-1'
+  id: string; // 'hand-0' | 'hand-1' | 'hand-2' | 'hand-3'
   x: number; // viewport pixel x
   y: number; // viewport pixel y
   gesture: HandGestureMode;
@@ -44,6 +46,8 @@ export interface TrackedHand {
   predicted: boolean;
   /** 映射到视口坐标后的 21 个手部关键点（用于可选骨骼调试层） */
   skeleton?: NormalizedPoint[];
+  /** 双人模式下按 X 半区归属的玩家侧 */
+  owner?: PlayerSide;
 }
 
 export type InferenceThreadMode = 'worker' | 'main' | 'none';
@@ -134,6 +138,8 @@ export interface FruitEntity {
   hasEnteredScreen: boolean;
   deflected?: boolean;
   spawnTime: number;
+  /** PK 分屏归属；合作/单人模式为 undefined（全场共享） */
+  side?: PlayerSide;
   /** 石榴连切状态 */
   multiSliceActive?: boolean;
   multiSliceRemaining?: number;
@@ -209,7 +215,14 @@ export interface BladePoint {
 }
 
 export interface MenuTarget {
-  id: 'start_classic' | 'start_arcade' | 'start_zen' | 'restart' | 'back_menu';
+  id:
+    | 'start_classic'
+    | 'start_arcade'
+    | 'start_zen'
+    | 'start_duel_pk'
+    | 'start_coop_guard'
+    | 'restart'
+    | 'back_menu';
   label: string;
   sublabel: string;
   kind: FruitKind;
@@ -220,6 +233,14 @@ export interface MenuTarget {
   rotation: number;
   ringColor: string;
   sliced: boolean;
+}
+
+export interface DualSideSummary {
+  score: number;
+  maxCombo: number;
+  slicedCount: number;
+  deflectedCount: number;
+  crossSlashCount: number;
 }
 
 export interface RunSummary {
@@ -233,6 +254,19 @@ export interface RunSummary {
   deflectedCount: number;
   crossSlashCount: number;
   newlyUnlocked: AchievementDef[];
+  /** 双人 PK 结算 */
+  duel?: {
+    winner: PlayerSide | 'draw';
+    mvpSide: PlayerSide;
+    mvpReason: string;
+    p1: DualSideSummary;
+    p2: DualSideSummary;
+  };
+  /** 合作守护结算 */
+  coop?: {
+    sharedLivesLeft: number;
+    unionCritCount: number;
+  };
 }
 
 export interface HudSnapshot {
@@ -251,4 +285,11 @@ export interface HudSnapshot {
   deflectedCount: number;
   diagnostics: VisionDiagnostics;
   calibration: CalibrationSnapshot;
+  dual?: {
+    p1Score: number;
+    p2Score: number;
+    p1Combo: number;
+    p2Combo: number;
+    unionCritCount: number;
+  };
 }
