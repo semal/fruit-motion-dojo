@@ -94,6 +94,24 @@ export const FRUIT_SPECS: Record<FruitKind, FruitSpec> = {
     points: 2,
     isSpecial: true,
   },
+  magnetic_pineapple: {
+    name: '磁力菠萝',
+    radius: 48,
+    juiceColor: '#ffe066',
+    rindColor: '#c77d0a',
+    fleshColor: '#ffd60a',
+    points: 3,
+    isSpecial: true,
+  },
+  golden_peach: {
+    name: '回血金桃',
+    radius: 44,
+    juiceColor: '#ffd6a5',
+    rindColor: '#f4a261',
+    fleshColor: '#ffe8c8',
+    points: 3,
+    isSpecial: true,
+  },
   bomb: {
     name: '炸弹',
     radius: 42,
@@ -151,6 +169,12 @@ export function drawFruitArt(
       break;
     case 'pomegranate':
       drawPomegranate(ctx, r, timeSec, showCrossSection);
+      break;
+    case 'magnetic_pineapple':
+      drawMagneticPineapple(ctx, r, timeSec);
+      break;
+    case 'golden_peach':
+      drawGoldenPeach(ctx, r, timeSec, showCrossSection);
       break;
     case 'bomb':
       drawBomb(ctx, r, timeSec);
@@ -611,6 +635,105 @@ function drawPomegranate(
     ctx.beginPath();
     ctx.ellipse(-r * 0.32, -r * 0.32, r * 0.24, r * 0.14, -0.6, 0, Math.PI * 2);
     ctx.fill();
+  }
+}
+
+function drawMagneticPineapple(ctx: CanvasRenderingContext2D, r: number, timeSec: number): void {
+  const pulse = 0.9 + Math.sin(timeSec * 9) * 0.12;
+  const halo = ctx.createRadialGradient(0, 0, r * 0.3, 0, 0, r * 1.55 * pulse);
+  halo.addColorStop(0, 'rgba(255, 214, 10, 0.5)');
+  halo.addColorStop(0.55, 'rgba(72, 202, 228, 0.28)');
+  halo.addColorStop(1, 'rgba(72, 202, 228, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.55 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 磁力环
+  ctx.strokeStyle = `rgba(72, 202, 228, ${0.55 + pulse * 0.35})`;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.18 * pulse, 0, Math.PI * 2);
+  ctx.stroke();
+
+  drawPineapple(ctx, r);
+
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.75)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 4; i++) {
+    const a = timeSec * 2.4 + (i * Math.PI) / 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * (0.55 + (i % 2) * 0.2), a, a + 0.7);
+    ctx.stroke();
+  }
+}
+
+function drawGoldenPeach(
+  ctx: CanvasRenderingContext2D,
+  r: number,
+  timeSec: number,
+  cut: boolean,
+): void {
+  const pulse = 0.88 + Math.sin(timeSec * 7) * 0.14;
+  const halo = ctx.createRadialGradient(0, 0, r * 0.25, 0, 0, r * 1.5 * pulse);
+  halo.addColorStop(0, 'rgba(255, 214, 160, 0.55)');
+  halo.addColorStop(1, 'rgba(244, 162, 97, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, r * 1.5 * pulse, 0, Math.PI * 2);
+  ctx.fill();
+
+  const grad = ctx.createRadialGradient(-r * 0.3, -r * 0.3, r * 0.1, 0, 0, r);
+  grad.addColorStop(0, '#fff1d6');
+  grad.addColorStop(0.45, '#ffb703');
+  grad.addColorStop(1, '#e76f51');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 0.72);
+  ctx.bezierCurveTo(r * 0.95, -r * 1.05, r * 1.15, r * 0.15, r * 0.55, r * 0.85);
+  ctx.bezierCurveTo(r * 0.2, r * 1.08, -r * 0.2, r * 1.08, -r * 0.55, r * 0.85);
+  ctx.bezierCurveTo(-r * 1.15, r * 0.15, -r * 0.95, -r * 1.05, 0, -r * 0.72);
+  ctx.fill();
+
+  // 桃心沟
+  ctx.strokeStyle = 'rgba(180, 70, 40, 0.35)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, -r * 0.55);
+  ctx.quadraticCurveTo(r * 0.05, 0, 0, r * 0.7);
+  ctx.stroke();
+
+  if (cut) {
+    ctx.fillStyle = '#fff8e7';
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e09f3e';
+    ctx.beginPath();
+    ctx.ellipse(0, r * 0.08, r * 0.12, r * 0.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.fillStyle = '#40916c';
+    ctx.beginPath();
+    ctx.ellipse(r * 0.22, -r * 0.78, r * 0.28, r * 0.14, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#5c3a21';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.68);
+    ctx.quadraticCurveTo(r * 0.08, -r * 1.05, r * 0.18, -r * 1.12);
+    ctx.stroke();
+
+    // 十字回血符
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
+    ctx.lineWidth = 3.5;
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 0.22);
+    ctx.lineTo(0, r * 0.22);
+    ctx.moveTo(-r * 0.22, 0);
+    ctx.lineTo(r * 0.22, 0);
+    ctx.stroke();
   }
 }
 

@@ -8,6 +8,7 @@ import {
   BgMode,
   BladeSkinId,
   CalibrationSnapshot,
+  DojoThemeId,
   HudSnapshot,
   InferenceThreadMode,
   MappingMode,
@@ -18,6 +19,7 @@ import {
   UserSettings,
   VisionDiagnostics,
 } from './game/types';
+import { loadDailyRecord } from './game/dailyChallenge';
 import { PwaStatusSnapshot, registerPwaServiceWorker } from './pwa/registerSw';
 import { AdaptiveDecision } from './vision/adaptivePerformance';
 import { HandTracker, TrackerStatus } from './vision/handTracker';
@@ -101,6 +103,7 @@ const segSensitivity = document.getElementById('seg-sensitivity') as HTMLElement
 const segMapping = document.getElementById('seg-mapping') as HTMLElement;
 const segQuality = document.getElementById('seg-quality') as HTMLElement;
 const segSkin = document.getElementById('seg-skin') as HTMLElement;
+const segDojoTheme = document.getElementById('seg-dojo-theme') as HTMLElement;
 const segModelSource = document.getElementById('seg-model-source') as HTMLElement;
 const modelCacheStatusEl = document.getElementById('model-cache-status') as HTMLElement;
 const pwaOfflineStatusEl = document.getElementById('pwa-offline-status') as HTMLElement;
@@ -108,6 +111,9 @@ const btnClearModelCache = document.getElementById('btn-clear-model-cache') as H
 const volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
 const volumeLabel = document.getElementById('volume-label') as HTMLElement;
 const btnMuteToggle = document.getElementById('btn-mute-toggle') as HTMLButtonElement;
+const bgmVolumeSlider = document.getElementById('bgm-volume-slider') as HTMLInputElement;
+const bgmVolumeLabel = document.getElementById('bgm-volume-label') as HTMLElement;
+const btnBgmMuteToggle = document.getElementById('btn-bgm-mute-toggle') as HTMLButtonElement;
 const chkSkeleton = document.getElementById('chk-skeleton') as HTMLInputElement;
 const chkDiagnostics = document.getElementById('chk-diagnostics') as HTMLInputElement;
 const btnRerunCalibration = document.getElementById('btn-rerun-calibration') as HTMLButtonElement;
@@ -322,12 +328,15 @@ registerPwaServiceWorker({
 });
 
 function renderProfileModal(profile: PlayerProfile): void {
+  const daily = loadDailyRecord();
   const bestOverall = Math.max(
     profile.bestScores.classic,
     profile.bestScores.arcade,
     profile.bestScores.zen,
     profile.bestScores.duel_pk ?? 0,
     profile.bestScores.coop_guard ?? 0,
+    profile.bestScores.daily ?? 0,
+    daily.bestScore,
   );
   profileStatsEl.innerHTML = `
     <div class="stat-box"><div class="stat-val">${profile.totalGames}</div><div class="stat-lbl">总对局数</div></div>
@@ -335,6 +344,8 @@ function renderProfileModal(profile: PlayerProfile): void {
     <div class="stat-box"><div class="stat-val">${profile.totalSliced}</div><div class="stat-lbl">累计切果</div></div>
     <div class="stat-box"><div class="stat-val">${profile.bestCombo}x</div><div class="stat-lbl">最大连击</div></div>
     <div class="stat-box"><div class="stat-val">${profile.totalDeflected}</div><div class="stat-lbl">弹飞炸弹</div></div>
+    <div class="stat-box"><div class="stat-val">${daily.streakDays}</div><div class="stat-lbl">每日连胜</div></div>
+    <div class="stat-box"><div class="stat-val">${daily.bestScore}</div><div class="stat-lbl">今日挑战最佳</div></div>
   `;
 
   const unlockedSet = new Set(profile.unlockedAchievements);
@@ -504,12 +515,18 @@ function syncSettingsUi(): void {
   volumeSlider.value = String(pct);
   volumeLabel.textContent = settings.muted ? '已静音' : `${pct}%`;
   btnMuteToggle.textContent = settings.muted ? '🔇 静音' : '🔊 开启';
+
+  const bgmPct = Math.round((settings.bgmVolume ?? 0.55) * 100);
+  bgmVolumeSlider.value = String(bgmPct);
+  bgmVolumeLabel.textContent = settings.bgmMuted ? '已静音' : `${bgmPct}%`;
+  btnBgmMuteToggle.textContent = settings.bgmMuted ? '🔇 静音' : '🎵 开启';
   versionTag.textContent = `v${APP_VERSION}`;
 
   markSegSelected(segSensitivity, settings.sensitivity);
   markSegSelected(segMapping, settings.mappingMode);
   markSegSelected(segQuality, settings.quality);
   markSegSelected(segSkin, settings.bladeSkin);
+  markSegSelected(segDojoTheme, settings.dojoTheme ?? 'classic');
   markSegSelected(segModelSource, settings.modelSourceMode);
   syncSimSlowButton();
 }
@@ -717,6 +734,11 @@ segSkin.addEventListener('click', (e) => {
   if (val) updateSettings({ bladeSkin: val });
 });
 
+segDojoTheme.addEventListener('click', (e) => {
+  const val = (e.target as HTMLElement).closest('button')?.dataset.val as DojoThemeId | undefined;
+  if (val) updateSettings({ dojoTheme: val });
+});
+
 segModelSource.addEventListener('click', (e) => {
   const val = (e.target as HTMLElement).closest('button')?.dataset.val as ModelSourceMode | undefined;
   if (val) {
@@ -742,6 +764,17 @@ volumeSlider.addEventListener('input', () => {
 btnMuteToggle.addEventListener('click', () => {
   sound.unlock();
   updateSettings({ muted: !settings.muted });
+});
+
+bgmVolumeSlider.addEventListener('input', () => {
+  sound.unlock();
+  const vol = Math.max(0, Math.min(1, Number(bgmVolumeSlider.value) / 100));
+  updateSettings({ bgmVolume: vol, bgmMuted: vol === 0 });
+});
+
+btnBgmMuteToggle.addEventListener('click', () => {
+  sound.unlock();
+  updateSettings({ bgmMuted: !settings.bgmMuted });
 });
 
 chkSkeleton.addEventListener('change', () => {

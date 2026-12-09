@@ -197,10 +197,27 @@
             </div>
 
             <div class="setting-group">
-              <label>主音量 <span id="volume-label">85%</span></label>
+              <label>道场底板主题</label>
+              <div class="seg-control" id="seg-dojo-theme">
+                <button data-val="classic">🪵 经典木板</button>
+                <button data-val="sakura">🌸 樱花庭院</button>
+                <button data-val="bamboo_moon">🌙 竹林夜月</button>
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>音效音量 <span id="volume-label">85%</span></label>
               <div class="volume-row">
                 <button id="btn-mute-toggle" class="btn-ghost btn-sm">🔊 开启</button>
                 <input id="volume-slider" type="range" min="0" max="100" value="85" />
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label>道场 BGM <span id="bgm-volume-label">55%</span></label>
+              <div class="volume-row">
+                <button id="btn-bgm-mute-toggle" class="btn-ghost btn-sm">🎵 开启</button>
+                <input id="bgm-volume-slider" type="range" min="0" max="100" value="55" />
               </div>
             </div>
 
@@ -238,7 +255,7 @@
             </div>
           </div>
           <div class="modal-footer">
-            <span class="version-tag" id="version-tag">v1.0.0</span>
+            <span class="version-tag" id="version-tag">v1.1.0</span>
             <button id="btn-rerun-calibration" class="btn-ghost btn-sm">🎯 3 秒手势校准</button>
             <button class="btn-primary" data-close="settings-modal">完成</button>
           </div>

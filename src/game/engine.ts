@@ -16,6 +16,8 @@ import {
 import { FRUIT_SPECS } from './fruits';
 import { GameRenderer } from './renderer';
 import { WaveSpawner } from './spawner';
+import { recordDailyRun } from './dailyChallenge';
+import { createDailyRng } from './prng';
 import {
   computeDojoRank,
   loadProfile,
@@ -104,6 +106,9 @@ export class GameEngine {
 
   private frostRemaining = 0;
   private frenzyRemaining = 0;
+  private magnetRemaining = 0;
+  private magnetX = 0;
+  private magnetY = 0;
 
   private flashAlpha = 0;
   private flashColor = '#ffffff';
@@ -206,6 +211,8 @@ export class GameEngine {
 
     this.sound.setEnabled(!next.muted);
     this.sound.setVolume(next.volume);
+    this.sound.setBgmEnabled(!next.bgmMuted);
+    this.sound.setBgmVolume(next.bgmVolume);
   }
 
   public togglePause(): void {
@@ -232,6 +239,9 @@ export class GameEngine {
     this.pendingAction = null;
     this.blades.clearAll();
     this.handSideByTrack.clear();
+    this.spawner.setRng(null);
+    this.sound.stopBgm();
+    this.sound.setBgmIntensity(0);
     void this.tracker.setNumHands(2);
     this.setupMenuTargets();
     this.pushHud(true);
@@ -268,11 +278,11 @@ export class GameEngine {
   }
 
   private setupMenuTargets(): void {
-    const cyTop = Math.max(this.height * 0.48, 255);
+    const cyTop = Math.max(this.height * 0.46, 245);
     const cyBot = Math.max(this.height * 0.68, 390);
     const spreadTop = Math.min(260, this.width * 0.27);
-    const spreadBot = Math.min(200, this.width * 0.22);
-    const r = Math.min(48, Math.max(34, Math.min(this.width, this.height) * 0.06));
+    const spreadBot = Math.min(240, this.width * 0.26);
+    const r = Math.min(46, Math.max(32, Math.min(this.width, this.height) * 0.055));
     this.menuTargets = [
       {
         id: 'start_classic',
@@ -314,11 +324,24 @@ export class GameEngine {
         sliced: false,
       },
       {
+        id: 'start_daily',
+        label: '每日道场挑战',
+        sublabel: '同日同种子 · 打卡连胜',
+        kind: 'magnetic_pineapple',
+        x: this.width * 0.5 - spreadBot,
+        y: cyBot,
+        baseY: cyBot,
+        radius: r,
+        rotation: 0,
+        ringColor: '#48cae4',
+        sliced: false,
+      },
+      {
         id: 'start_duel_pk',
         label: '双人分屏 PK',
         sublabel: '左右半区 · 60 秒对决',
         kind: 'pineapple',
-        x: this.width * 0.5 - spreadBot,
+        x: this.width * 0.5,
         y: cyBot,
         baseY: cyBot,
         radius: r,
@@ -395,19 +418,30 @@ export class GameEngine {
     this.handSideByTrack.clear();
     this.frostRemaining = 0;
     this.frenzyRemaining = 0;
+    this.magnetRemaining = 0;
     this.fruits = [];
     this.menuTargets = [];
     this.comboBuckets.clear();
     this.lastHandSliceTime.clear();
     this.spawner.reset();
+    if (mode === 'daily') {
+      const { rng } = createDailyRng();
+      this.spawner.setRng(rng);
+    } else {
+      this.spawner.setRng(null);
+    }
     void this.tracker.setNumHands(needsFourHands(mode) ? 4 : 2);
     this.sound.playStart();
+    this.sound.setBgmIntensity(0);
+    this.sound.startBgm();
     this.pushHud(true);
   }
 
   private endGame(): void {
     if (this.state === 'gameover') return;
     this.state = 'gameover';
+    this.sound.stopBgm();
+    this.sound.setBgmIntensity(0);
 
     if (this.mode === 'duel_pk') {
       this.score = this.dualP1.score + this.dualP2.score;
@@ -428,6 +462,17 @@ export class GameEngine {
     });
     this.profile = updated;
     saveProfile(this.profile);
+
+    let dailyBest = this.profile.bestScores.daily;
+    let dailyIsNewBest = isNewBest;
+    if (this.mode === 'daily') {
+      const daily = recordDailyRun(this.score);
+      dailyBest = daily.record.bestScore;
+      dailyIsNewBest = daily.isNewBest;
+      this.profile.bestScores.daily = Math.max(this.profile.bestScores.daily, dailyBest);
+      saveProfile(this.profile);
+    }
+
     this.callbacks.onProfileChange?.(this.profile);
 
     if (newlyUnlocked.length > 0) {
@@ -441,8 +486,8 @@ export class GameEngine {
     this.runSummary = {
       mode: this.mode,
       score: this.score,
-      bestScore: this.profile.bestScores[this.mode],
-      isNewBest,
+      bestScore: this.mode === 'daily' ? dailyBest : this.profile.bestScores[this.mode],
+      isNewBest: this.mode === 'daily' ? dailyIsNewBest : isNewBest,
       rank: computeDojoRank(this.mode, this.score),
       slicedCount: this.slicedCount,
       maxCombo: this.maxCombo,
@@ -466,8 +511,10 @@ export class GameEngine {
 
     this.frostRemaining = 0;
     this.frenzyRemaining = 0;
+    this.magnetRemaining = 0;
     this.fruits = [];
     this.comboBuckets.clear();
+    this.spawner.setRng(null);
     void this.tracker.setNumHands(2);
     this.setupGameOverTargets();
     this.pushHud(true);
@@ -663,10 +710,21 @@ export class GameEngine {
     if (this.frenzyRemaining > 0) {
       this.frenzyRemaining = Math.max(0, this.frenzyRemaining - rawDt);
     }
+    if (this.magnetRemaining > 0) {
+      this.magnetRemaining = Math.max(0, this.magnetRemaining - rawDt);
+    }
 
     const activePomegranate = this.fruits.find((f) => f.multiSliceActive);
     const physicsScale = activePomegranate ? 0.16 : this.frostRemaining > 0 ? 0.46 : 1.0;
     const physDt = rawDt * physicsScale;
+
+    // 自适应 BGM：狂热喷泉 / 石榴连斩时加速升调
+    if (this.state === 'playing') {
+      const pomHits = activePomegranate?.multiSliceHits ?? 0;
+      const intensity =
+        (this.frenzyRemaining > 0 ? 1 : 0) + Math.min(0.5, pomHits * 0.05);
+      this.sound.setBgmIntensity(intensity);
+    }
 
     if (this.state === 'playing') {
       const modeMeta = MODE_META[this.mode];
@@ -720,6 +778,7 @@ export class GameEngine {
       timeSec: this.timeSec,
       nowMs,
       bgMode: this.settings.bgMode,
+      dojoTheme: this.settings.dojoTheme,
       bladeSkin: this.settings.bladeSkin,
       showSkeleton: this.settings.showSkeleton,
       video: this.tracker.getVideo(),
@@ -830,6 +889,8 @@ export class GameEngine {
         this.startGame('duel_pk');
       } else if (target.id === 'start_coop_guard') {
         this.startGame('coop_guard');
+      } else if (target.id === 'start_daily') {
+        this.startGame('daily');
       } else if (target.id === 'restart') {
         this.startGame(this.mode);
       } else if (target.id === 'back_menu') {
@@ -1012,6 +1073,25 @@ export class GameEngine {
       this.sound.playFrenzy();
       this.spawnShockwave(fruit.x, fruit.y, 290, '#ffd60a', 6);
       this.spawnText(fruit.x, fruit.y - 20, '⭐ 狂热双倍喷泉!', '零炸弹 · 双倍得分', '#ffe28a', 1.2);
+    } else if (fruit.kind === 'magnetic_pineapple') {
+      this.magnetRemaining = 1.35;
+      this.magnetX = fruit.x;
+      this.magnetY = fruit.y;
+      this.sound.playFrenzy();
+      this.spawnShockwave(fruit.x, fruit.y, 300, '#48cae4', 6);
+      this.spawnText(fruit.x, fruit.y - 20, '🧲 磁力菠萝!', '附近水果聚拢便于一刀全收', '#90e0ef', 1.15);
+    } else if (fruit.kind === 'golden_peach') {
+      const canHeal =
+        (this.mode === 'classic' || this.mode === 'daily' || this.mode === 'coop_guard') &&
+        this.lives < (this.mode === 'coop_guard' ? COOP_MAX_LIVES : CLASSIC_MAX_LIVES);
+      if (canHeal) {
+        this.lives += 1;
+        this.sound.playAchievement();
+        this.spawnShockwave(fruit.x, fruit.y, 240, '#ffb703', 5);
+        this.spawnText(fruit.x, fruit.y - 20, '🍑 回血金桃!', '恢复 1 条生命', '#ffe8c8', 1.15);
+      } else {
+        this.spawnText(fruit.x, fruit.y - 20, '🍑 金桃加分!', `+${gained}`, '#ffe8c8', 1.05);
+      }
     } else if (mult > 1) {
       this.spawnText(fruit.x, fruit.y - 16, `+${gained}`, undefined, '#ffe28a', 0.8);
     }
@@ -1134,7 +1214,7 @@ export class GameEngine {
     this.spawnShockwave(bomb.x, bomb.y, 340, '#ff4d4f', 9);
     this.spawnSparks(bomb.x, bomb.y, '#ff6b35', 38);
 
-    if (this.mode === 'classic' || this.mode === 'coop_guard') {
+    if (this.mode === 'classic' || this.mode === 'daily' || this.mode === 'coop_guard') {
       if (this.mode === 'coop_guard') {
         this.lives = Math.max(0, this.lives - 1);
         this.spawnText(bomb.x, bomb.y, '💥 切到炸弹 -1 命!', '握拳可弹飞 · 共守道场', '#ff6b6b', 1.25);
@@ -1324,6 +1404,17 @@ export class GameEngine {
         continue;
       }
 
+      if (this.magnetRemaining > 0 && f.kind !== 'bomb' && !f.deflected) {
+        const dx = this.magnetX - f.x;
+        const dy = this.magnetY - f.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        if (dist < Math.min(this.width, this.height) * 0.42) {
+          const pull = 520 * (1 - dist / (Math.min(this.width, this.height) * 0.42));
+          f.vx += (dx / dist) * pull * physDt;
+          f.vy += (dy / dist) * pull * physDt;
+        }
+      }
+
       f.x += f.vx * physDt;
       f.y += f.vy * physDt;
       f.vy += g * physDt;
@@ -1337,7 +1428,7 @@ export class GameEngine {
         const isNormalFruit = f.kind !== 'bomb' && !FRUIT_SPECS[f.kind].isSpecial;
         if (
           this.state === 'playing' &&
-          (this.mode === 'classic' || this.mode === 'coop_guard') &&
+          (this.mode === 'classic' || this.mode === 'coop_guard' || this.mode === 'daily') &&
           isNormalFruit &&
           f.hasEnteredScreen &&
           this.frenzyRemaining <= 0

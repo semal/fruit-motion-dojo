@@ -1,13 +1,14 @@
 import {
   AchievementDef,
   BladeSkinId,
+  DojoThemeId,
   GameMode,
   QualityPreset,
   SensitivityLevel,
   UserSettings,
 } from '../game/types';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 export const MODE_META: Record<
   GameMode,
@@ -59,6 +60,38 @@ export const MODE_META: Record<
     hasLives: true,
     hasBombs: true,
     dual: true,
+  },
+  daily: {
+    name: '每日道场挑战',
+    shortDesc: '同日同种子 · 打卡连胜冲榜',
+    durationSec: 0,
+    hasLives: true,
+    hasBombs: true,
+    dual: false,
+  },
+};
+
+export interface DojoThemeSpec {
+  id: DojoThemeId;
+  name: string;
+  colors: [string, string, string];
+}
+
+export const DOJO_THEMES: Record<DojoThemeId, DojoThemeSpec> = {
+  classic: {
+    id: 'classic',
+    name: '经典木板',
+    colors: ['#5a331a', '#3e2110', '#201007'],
+  },
+  sakura: {
+    id: 'sakura',
+    name: '樱花庭院',
+    colors: ['#6b3a4a', '#3d2432', '#1a1018'],
+  },
+  bamboo_moon: {
+    id: 'bamboo_moon',
+    name: '竹林夜月',
+    colors: ['#1e3a2f', '#12261f', '#0a1410'],
   },
 };
 
@@ -121,12 +154,15 @@ export const SENSITIVITY_PROFILES: Record<
 
 export const DEFAULT_SETTINGS: UserSettings = {
   bgMode: 'blend',
+  dojoTheme: 'classic',
   bladeSkin: 'steel',
   sensitivity: 'medium',
   quality: 'balanced',
   mappingMode: 'exact',
   volume: 0.85,
   muted: false,
+  bgmVolume: 0.55,
+  bgmMuted: false,
   showSkeleton: false,
   showDiagnostics: false,
   calibrationCompleted: false,

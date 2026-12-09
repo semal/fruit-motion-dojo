@@ -1,10 +1,13 @@
 export type GameState = 'menu' | 'playing' | 'paused' | 'gameover';
 
-export type GameMode = 'classic' | 'arcade' | 'zen' | 'duel_pk' | 'coop_guard';
+export type GameMode = 'classic' | 'arcade' | 'zen' | 'duel_pk' | 'coop_guard' | 'daily';
 
 export type PlayerSide = 'p1' | 'p2';
 
 export type BgMode = 'blend' | 'wood' | 'camera';
+
+/** 道场底板主题皮肤（与摄像头融合模式独立） */
+export type DojoThemeId = 'classic' | 'sakura' | 'bamboo_moon';
 
 export type BladeSkinId = 'steel' | 'crimson' | 'bamboo' | 'thunder';
 
@@ -27,6 +30,8 @@ export type FruitKind =
   | 'frost_banana'
   | 'golden_star'
   | 'pomegranate'
+  | 'magnetic_pineapple'
+  | 'golden_peach'
   | 'bomb';
 
 export type HandGestureMode = 'blade' | 'fist';
@@ -94,12 +99,19 @@ export interface CalibrationSnapshot {
 
 export interface UserSettings {
   bgMode: BgMode;
+  dojoTheme: DojoThemeId;
   bladeSkin: BladeSkinId;
   sensitivity: SensitivityLevel;
   quality: QualityPreset;
   mappingMode: MappingMode;
-  volume: number; // 0..1
+  /** 音效音量 0..1 */
+  volume: number;
+  /** 音效静音 */
   muted: boolean;
+  /** BGM 音量 0..1 */
+  bgmVolume: number;
+  /** BGM 静音 */
+  bgmMuted: boolean;
   showSkeleton: boolean;
   showDiagnostics: boolean;
   calibrationCompleted: boolean;
@@ -221,6 +233,7 @@ export interface MenuTarget {
     | 'start_zen'
     | 'start_duel_pk'
     | 'start_coop_guard'
+    | 'start_daily'
     | 'restart'
     | 'back_menu';
   label: string;

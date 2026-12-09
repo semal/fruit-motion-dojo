@@ -1,4 +1,4 @@
-import { BLADE_SKINS, MODE_META } from '../config/gameConfig';
+import { BLADE_SKINS, DOJO_THEMES, MODE_META } from '../config/gameConfig';
 import { computeVideoCoverRect } from '../vision/projection';
 import { BladeTrackState } from './blade';
 import { sideLabel } from './dualPlay';
@@ -7,6 +7,7 @@ import {
   BgMode,
   BladeSkinId,
   CalibrationSnapshot,
+  DojoThemeId,
   FloatingText,
   FruitEntity,
   GameMode,
@@ -46,6 +47,7 @@ export interface RenderContextData {
   timeSec: number;
   nowMs: number;
   bgMode: BgMode;
+  dojoTheme: DojoThemeId;
   bladeSkin: BladeSkinId;
   showSkeleton: boolean;
   video: HTMLVideoElement | null;
@@ -78,21 +80,24 @@ export class GameRenderer {
   private woodCanvas: HTMLCanvasElement;
   private woodWidth = 0;
   private woodHeight = 0;
+  private woodTheme: DojoThemeId = 'classic';
 
   constructor() {
     this.woodCanvas = document.createElement('canvas');
   }
 
-  private ensureWoodTexture(width: number, height: number): void {
-    if (this.woodWidth === width && this.woodHeight === height) return;
+  private ensureWoodTexture(width: number, height: number, theme: DojoThemeId): void {
+    if (this.woodWidth === width && this.woodHeight === height && this.woodTheme === theme) return;
     this.woodWidth = width;
     this.woodHeight = height;
+    this.woodTheme = theme;
     this.woodCanvas.width = width;
     this.woodCanvas.height = height;
 
     const ctx = this.woodCanvas.getContext('2d');
     if (!ctx) return;
 
+    const palette = DOJO_THEMES[theme]?.colors ?? DOJO_THEMES.classic.colors;
     const baseGrad = ctx.createRadialGradient(
       width * 0.5,
       height * 0.45,
@@ -101,9 +106,9 @@ export class GameRenderer {
       height * 0.5,
       Math.max(width, height) * 0.78,
     );
-    baseGrad.addColorStop(0, '#5a331a');
-    baseGrad.addColorStop(0.55, '#3e2110');
-    baseGrad.addColorStop(1, '#201007');
+    baseGrad.addColorStop(0, palette[0]);
+    baseGrad.addColorStop(0.55, palette[1]);
+    baseGrad.addColorStop(1, palette[2]);
     ctx.fillStyle = baseGrad;
     ctx.fillRect(0, 0, width, height);
 
@@ -137,6 +142,12 @@ export class GameRenderer {
       ctx.fillRect(0, y + 3, width, 1.5);
     }
 
+    if (theme === 'sakura') {
+      this.paintSakuraMotifs(ctx, width, height);
+    } else if (theme === 'bamboo_moon') {
+      this.paintBambooMoonMotifs(ctx, width, height);
+    }
+
     const vignette = ctx.createRadialGradient(
       width * 0.5,
       height * 0.5,
@@ -146,14 +157,75 @@ export class GameRenderer {
       Math.max(width, height) * 0.72,
     );
     vignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    vignette.addColorStop(1, 'rgba(12, 5, 2, 0.58)');
+    vignette.addColorStop(1, theme === 'bamboo_moon' ? 'rgba(4, 12, 10, 0.62)' : 'rgba(12, 5, 2, 0.58)');
     ctx.fillStyle = vignette;
     ctx.fillRect(0, 0, width, height);
   }
 
+  private paintSakuraMotifs(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+    ctx.fillStyle = 'rgba(255, 182, 193, 0.14)';
+    for (let i = 0; i < 28; i++) {
+      const x = ((i * 97) % width) + (i % 5) * 11;
+      const y = ((i * 53) % height) + (i % 3) * 17;
+      const r = 4 + (i % 5);
+      ctx.beginPath();
+      for (let p = 0; p < 5; p++) {
+        const a = (p / 5) * Math.PI * 2 - Math.PI / 2;
+        const px = x + Math.cos(a) * r;
+        const py = y + Math.sin(a) * r;
+        if (p === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    // 淡粉光带
+    const glow = ctx.createLinearGradient(0, 0, width, height * 0.4);
+    glow.addColorStop(0, 'rgba(255, 160, 180, 0.08)');
+    glow.addColorStop(1, 'rgba(255, 160, 180, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, width, height * 0.55);
+  }
+
+  private paintBambooMoonMotifs(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+    // 夜月
+    const moonX = width * 0.82;
+    const moonY = height * 0.18;
+    const moonR = Math.min(width, height) * 0.08;
+    const moonGrad = ctx.createRadialGradient(moonX - moonR * 0.2, moonY - moonR * 0.2, moonR * 0.2, moonX, moonY, moonR);
+    moonGrad.addColorStop(0, 'rgba(255, 248, 220, 0.85)');
+    moonGrad.addColorStop(1, 'rgba(200, 220, 180, 0.15)');
+    ctx.fillStyle = moonGrad;
+    ctx.beginPath();
+    ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 竹影竖条
+    ctx.strokeStyle = 'rgba(120, 200, 150, 0.12)';
+    ctx.lineWidth = 6;
+    for (let i = 0; i < 9; i++) {
+      const x = width * (0.08 + i * 0.1);
+      ctx.beginPath();
+      ctx.moveTo(x, height * 0.15);
+      ctx.lineTo(x + (i % 2 === 0 ? 12 : -10), height * 0.95);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(80, 160, 120, 0.1)';
+      ctx.lineWidth = 2;
+      for (let n = 0; n < 4; n++) {
+        const ny = height * (0.25 + n * 0.16);
+        ctx.beginPath();
+        ctx.moveTo(x - 10, ny);
+        ctx.lineTo(x + 14, ny - 8);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(120, 200, 150, 0.12)';
+      ctx.lineWidth = 6;
+    }
+  }
+
   public render(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
     const { width, height, shakeX, shakeY } = data;
-    this.ensureWoodTexture(width, height);
+    this.ensureWoodTexture(width, height, data.dojoTheme);
 
     ctx.save();
     ctx.translate(shakeX, shakeY);
