@@ -1,12 +1,25 @@
 /**
- * Web Audio API 过程化音效合成器（带主音量控制，零外部音频素材）
+ * Web Audio API 过程化音效 + 自适应道场 BGM（零外部音频素材）
+ * 音效与 BGM 独立静音/音量，不阻塞主线程（调度走 AudioParam）。
  */
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private bgmGain: GainNode | null = null;
   private enabled = true;
   private volume = 0.85;
+  private bgmEnabled = true;
+  private bgmVolume = 0.55;
   private lastWhooshTime = 0;
+
+  private bgmPlaying = false;
+  private bgmNextNoteTime = 0;
+  private bgmStep = 0;
+  private bgmTempo = 96;
+  private bgmPitch = 1;
+  private bgmTargetTempo = 96;
+  private bgmTargetPitch = 1;
+  private bgmTimerId: number | null = null;
 
   public isEnabled(): boolean {
     return this.enabled;
@@ -32,10 +45,35 @@ export class SoundEngine {
     return this.volume;
   }
 
+  public setBgmEnabled(v: boolean): void {
+    this.bgmEnabled = v;
+    this.syncBgmGain();
+  }
+
+  public isBgmEnabled(): boolean {
+    return this.bgmEnabled;
+  }
+
+  public setBgmVolume(v: number): void {
+    this.bgmVolume = Math.max(0, Math.min(1, v));
+    this.syncBgmGain();
+  }
+
+  public getBgmVolume(): number {
+    return this.bgmVolume;
+  }
+
   private syncMasterGain(): void {
     if (this.masterGain && this.ctx) {
       const target = this.enabled ? this.volume : 0;
       this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.02);
+    }
+  }
+
+  private syncBgmGain(): void {
+    if (this.bgmGain && this.ctx) {
+      const target = this.bgmEnabled ? this.bgmVolume * 0.32 : 0;
+      this.bgmGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.05);
     }
   }
 
@@ -49,6 +87,10 @@ export class SoundEngine {
         this.masterGain = this.ctx.createGain();
         this.masterGain.gain.value = this.enabled ? this.volume : 0;
         this.masterGain.connect(this.ctx.destination);
+
+        this.bgmGain = this.ctx.createGain();
+        this.bgmGain.gain.value = this.bgmEnabled ? this.bgmVolume * 0.32 : 0;
+        this.bgmGain.connect(this.ctx.destination);
       }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
@@ -66,6 +108,108 @@ export class SoundEngine {
       void this.ctx.resume();
     }
     return { ctx: this.ctx, out: this.masterGain };
+  }
+
+  /**
+   * 自适应 BGM：狂热喷泉 / 石榴连斩时加速升调。
+   * intensity 0=常态，1=狂热，1.4≈石榴高潮。
+   */
+  public setBgmIntensity(intensity: number): void {
+    const t = Math.max(0, Math.min(1.5, intensity));
+    this.bgmTargetTempo = 96 + t * 52;
+    this.bgmTargetPitch = 1 + t * 0.28;
+  }
+
+  public startBgm(): void {
+    this.unlock();
+    if (!this.ctx || !this.bgmGain) return;
+    if (this.bgmPlaying) return;
+    this.bgmPlaying = true;
+    this.bgmStep = 0;
+    this.bgmNextNoteTime = this.ctx.currentTime + 0.05;
+    this.scheduleBgm();
+  }
+
+  public stopBgm(): void {
+    this.bgmPlaying = false;
+    if (this.bgmTimerId !== null) {
+      window.clearTimeout(this.bgmTimerId);
+      this.bgmTimerId = null;
+    }
+  }
+
+  private scheduleBgm(): void {
+    if (!this.bgmPlaying || !this.ctx || !this.bgmGain) return;
+
+    // 平滑追赶目标节奏/音高
+    this.bgmTempo += (this.bgmTargetTempo - this.bgmTempo) * 0.08;
+    this.bgmPitch += (this.bgmTargetPitch - this.bgmPitch) * 0.08;
+
+    const lookAhead = 0.18;
+    const now = this.ctx.currentTime;
+    while (this.bgmNextNoteTime < now + lookAhead) {
+      this.playBgmStep(this.bgmNextNoteTime, this.bgmStep);
+      const secondsPerBeat = 60 / this.bgmTempo;
+      this.bgmNextNoteTime += secondsPerBeat / 2; // 八分音符
+      this.bgmStep++;
+    }
+
+    this.bgmTimerId = window.setTimeout(() => this.scheduleBgm(), 40);
+  }
+
+  private playBgmStep(time: number, step: number): void {
+    if (!this.ctx || !this.bgmGain) return;
+    const ctx = this.ctx;
+    const out = this.bgmGain;
+
+    // 轻快五声音阶道场鼓点：底鼓 + 高音点缀
+    const isDownbeat = step % 4 === 0;
+    const isOff = step % 2 === 1;
+    const pentatonic = [261.63, 293.66, 329.63, 392.0, 440.0, 523.25];
+    const pitch = this.bgmPitch;
+
+    if (isDownbeat) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(78 * pitch, time);
+      osc.frequency.exponentialRampToValueAtTime(42 * pitch, time + 0.12);
+      gain.gain.setValueAtTime(0.22, time);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + 0.18);
+      osc.connect(gain);
+      gain.connect(out);
+      osc.start(time);
+      osc.stop(time + 0.2);
+    }
+
+    if (isOff || step % 8 === 2) {
+      const note = pentatonic[step % pentatonic.length] * pitch;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(note, time);
+      gain.gain.setValueAtTime(0.001, time);
+      gain.gain.linearRampToValueAtTime(0.07, time + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, time + 0.16);
+      osc.connect(gain);
+      gain.connect(out);
+      osc.start(time);
+      osc.stop(time + 0.18);
+    }
+
+    // 偶发木鱼感高音
+    if (step % 16 === 6) {
+      const click = ctx.createOscillator();
+      const cGain = ctx.createGain();
+      click.type = 'sine';
+      click.frequency.setValueAtTime(880 * pitch, time);
+      cGain.gain.setValueAtTime(0.05, time);
+      cGain.gain.exponentialRampToValueAtTime(0.001, time + 0.08);
+      click.connect(cGain);
+      cGain.connect(out);
+      click.start(time);
+      click.stop(time + 0.09);
+    }
   }
 
   private createNoiseBuffer(ctx: AudioContext, durationSec: number): AudioBuffer {
