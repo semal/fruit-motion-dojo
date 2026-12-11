@@ -1,5 +1,10 @@
 import { HandLandmarker } from '@mediapipe/tasks-vision';
-import { RawHandDetection, WorkerRequest, WorkerResponse } from './workerProtocol';
+import {
+  hasHardwareWebGL2,
+  RawHandDetection,
+  WorkerRequest,
+  WorkerResponse,
+} from './workerProtocol';
 
 interface WorkerScopeLike {
   postMessage(message: WorkerResponse): void;
@@ -15,9 +20,19 @@ function post(msg: WorkerResponse): void {
   scope.postMessage(msg);
 }
 
+function supportsHardwareOffscreenWebGL2(): boolean {
+  if (typeof OffscreenCanvas === 'undefined') return false;
+  try {
+    return hasHardwareWebGL2(new OffscreenCanvas(1, 1));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 直接从零拷贝传入的持久化缓存 / 下载 ArrayBuffer 实例化 HandLandmarker：
  * - 每次 delegate 尝试生成独立的 blob: URL，避免 GPU 失败后 ES Module 缓存导致 ModuleFactory 未重新挂载；
+ * - 若 OffscreenCanvas WebGL2 为软件模拟（如 SwiftShader），直接跳过 GPU 走 WASM SIMD CPU，避免 3–10 FPS 陷阱；
  * - wasm 二进制附带 application/wasm MIME，支持 WebAssembly.instantiateStreaming 极速编译。
  */
 async function initHandLandmarkerFromBuffers(
@@ -26,10 +41,17 @@ async function initHandLandmarkerFromBuffers(
   modelBuffer: ArrayBuffer,
   numHands: number,
   minConfidence: number,
+  preferredDelegates?: readonly ('GPU' | 'CPU')[],
 ): Promise<'GPU' | 'CPU'> {
   let lastErr: unknown;
+  const delegates: readonly ('GPU' | 'CPU')[] =
+    preferredDelegates && preferredDelegates.length > 0
+      ? preferredDelegates
+      : supportsHardwareOffscreenWebGL2()
+        ? ['GPU', 'CPU']
+        : ['CPU'];
 
-  for (const delegate of ['GPU', 'CPU'] as const) {
+  for (const delegate of delegates) {
     const offscreenCanvas =
       delegate === 'GPU' && typeof OffscreenCanvas !== 'undefined'
         ? new OffscreenCanvas(1, 1)
@@ -91,6 +113,7 @@ scope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         msg.modelBuffer,
         msg.numHands,
         msg.minConfidence,
+        msg.delegates,
       );
       post({ type: 'ready', delegate });
     } catch (err) {

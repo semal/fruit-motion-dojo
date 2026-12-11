@@ -23,6 +23,7 @@ import {
   ModelLoadProgress,
 } from './modelLoader';
 import {
+  hasHardwareWebGL2,
   RawHandDetection,
   supportsOffscreenWorkerInference,
   WorkerRequest,
@@ -35,18 +36,66 @@ const WORKER_FRAME_WATCHDOG_MS = 3_000;
 const SIMULATED_SLOW_DELAY_MS = 34;
 const MAX_GPU_INFERENCE_WIDTH = 640;
 const MAX_CPU_INFERENCE_WIDTH = 320;
+const RUNTIME_SLOW_INFERENCE_MS = 65;
+const RUNTIME_SLOW_MIN_FPS = 12;
+const RUNTIME_SLOW_SUSTAINED_MS = 2_500;
+const RUNTIME_SLOW_MIN_SAMPLES = 6;
 
 export function supportsMainThreadWebGL2(): boolean {
   if (typeof document === 'undefined') return false;
   try {
     const canvas = document.createElement('canvas');
-    const gl = canvas.getContext('webgl2');
-    if (!gl) return false;
-    gl.getExtension('WEBGL_lose_context')?.loseContext();
-    return true;
+    return hasHardwareWebGL2(canvas);
   } catch {
     return false;
   }
+}
+
+export interface RuntimeBackendTarget {
+  mode: 'worker' | 'main';
+  delegate: 'GPU' | 'CPU';
+}
+
+/**
+ * 当当前推理后端在真实运行期持续严重卡顿（如软件/异常驱动 WebGL 导致 >65ms 或 <12 FPS）时，
+ * 按收益从高到低挑选下一个未尝试过的后端组合：
+ * - worker:GPU 慢 → 优先主线程 GPU（绕过 Worker OffscreenCanvas WebGL 驱动瓶颈），其次 Worker SIMD CPU
+ * - main:GPU 慢 → 优先 Worker SIMD CPU（既提速又解放主线程 60 FPS 渲染），其次主线程 CPU
+ * - worker:CPU 慢 → 若主线程具备硬件 WebGL2 则尝试主线程 GPU
+ */
+export function pickNextRuntimeFallback(
+  currentMode: InferenceThreadMode,
+  currentDelegate: 'GPU' | 'CPU' | 'none',
+  attempted: ReadonlySet<string>,
+  caps: { mainHardwareWebGL2: boolean; offscreenWorker: boolean },
+): RuntimeBackendTarget | null {
+  const candidates: RuntimeBackendTarget[] = [];
+
+  if (currentMode === 'worker' && currentDelegate === 'GPU') {
+    if (caps.mainHardwareWebGL2) {
+      candidates.push({ mode: 'main', delegate: 'GPU' });
+    }
+    if (caps.offscreenWorker) {
+      candidates.push({ mode: 'worker', delegate: 'CPU' });
+    }
+    candidates.push({ mode: 'main', delegate: 'CPU' });
+  } else if (currentMode === 'main' && currentDelegate === 'GPU') {
+    if (caps.offscreenWorker) {
+      candidates.push({ mode: 'worker', delegate: 'CPU' });
+    }
+    candidates.push({ mode: 'main', delegate: 'CPU' });
+  } else if (currentMode === 'worker' && currentDelegate === 'CPU') {
+    if (caps.mainHardwareWebGL2) {
+      candidates.push({ mode: 'main', delegate: 'GPU' });
+    }
+  }
+
+  for (const target of candidates) {
+    if (!attempted.has(`${target.mode}:${target.delegate}`)) {
+      return target;
+    }
+  }
+  return null;
 }
 
 export function computeEffectiveInferenceScale(
@@ -84,6 +133,9 @@ export class HandTracker {
   private workerFrameSeq = 0;
   private workerFrameSentMs = 0;
   private workerFallbackTriggered = false;
+  private runtimeFallbackInProgress = false;
+  private attemptedRuntimeBackends = new Set<string>();
+  private slowRuntimeStartMs: number | null = null;
 
   private stream: MediaStream | null = null;
   private status: TrackerStatus = 'idle';
@@ -298,6 +350,9 @@ export class HandTracker {
     this.modelSourceLabel = '--';
     this.modelInitMs = 0;
     this.modelFromCache = false;
+    this.runtimeFallbackInProgress = false;
+    this.attemptedRuntimeBackends.clear();
+    this.slowRuntimeStartMs = null;
   }
 
   /**
@@ -420,6 +475,9 @@ export class HandTracker {
       this.adaptive.reset();
       this.motion.reset();
       this.workerFallbackTriggered = false;
+      this.runtimeFallbackInProgress = false;
+      this.attemptedRuntimeBackends.clear();
+      this.slowRuntimeStartMs = null;
 
       const initStartedAt = performance.now();
 
@@ -565,7 +623,10 @@ export class HandTracker {
     }
   }
 
-  private tryInitWorker(assets: LoadedVisionAssets): Promise<boolean> {
+  private tryInitWorker(
+    assets: LoadedVisionAssets,
+    preferredDelegates?: readonly ('GPU' | 'CPU')[],
+  ): Promise<boolean> {
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const finish = (ok: boolean) => {
@@ -621,6 +682,7 @@ export class HandTracker {
           modelBuffer: assets.modelBuffer,
           numHands: this.numHands,
           minConfidence: 0.42,
+          ...(preferredDelegates ? { delegates: preferredDelegates } : {}),
         };
         // 零拷贝转移已缓存/已下载的 ArrayBuffer，加速 Worker 初始化
         worker.postMessage(initReq, [
@@ -693,8 +755,14 @@ export class HandTracker {
 
   private async initMainThreadLandmarker(
     signal?: AbortSignal,
-    delegates: readonly ('GPU' | 'CPU')[] = ['GPU', 'CPU'],
+    delegates?: readonly ('GPU' | 'CPU')[],
   ): Promise<{ landmarker: HandLandmarker; sourceLabel: string; fromCache: boolean }> {
+    const resolvedDelegates: readonly ('GPU' | 'CPU')[] =
+      delegates && delegates.length > 0
+        ? delegates
+        : supportsMainThreadWebGL2()
+          ? ['GPU', 'CPU']
+          : ['CPU'];
     const simdSupported = await FilesetResolver.isSimdSupported(false);
     const variant = simdSupported ? 'simd' : 'nosimd';
     const loaderConfig = resolveModelLoaderConfig({
@@ -709,7 +777,7 @@ export class HandTracker {
     });
 
     let lastErr: unknown;
-    for (const delegate of delegates) {
+    for (const delegate of resolvedDelegates) {
       const loaderBlobUrl = URL.createObjectURL(
         new Blob([assets.wasmLoaderBuffer], { type: 'text/javascript' }),
       );
@@ -821,12 +889,10 @@ export class HandTracker {
     }
 
     const hasNewVideoFrame = this.video.currentTime !== this.lastVideoTime;
-    if (hasNewVideoFrame) {
+    // 仅在 Worker 空闲时推进 lastVideoTime 并派发，避免推理刚好跨帧时误丢待处理帧导致帧率腰斩
+    if (hasNewVideoFrame && !this.workerInFlight) {
       this.lastVideoTime = this.video.currentTime;
-      // Worker 离屏推理不阻塞主线程，仅在空闲时立即派发最新帧，避免人为跳帧导致 FPS 暴跌
-      if (!this.workerInFlight) {
-        this.dispatchFrameToWorker(nowMs, vw, vh);
-      }
+      this.dispatchFrameToWorker(nowMs, vw, vh);
     }
 
     // 当自适应跳帧或 Worker 异步间隙超过 42ms 时，使用 95ms 惯性预测平滑桥接
@@ -995,6 +1061,115 @@ export class HandTracker {
     });
     if (decision.changed) {
       this.onPerformanceChange?.(decision);
+    }
+
+    // 运行期持续严重卡顿自愈：当非模拟弱算力下稳态耗时 >65ms 或 <12 FPS 持续 2.5s 时，自动切换更快后端
+    if (
+      !this.simulatedSlowdown &&
+      !this.runtimeFallbackInProgress &&
+      this.visionSampleCount >= RUNTIME_SLOW_MIN_SAMPLES
+    ) {
+      const criticallySlow =
+        this.inferenceMs > RUNTIME_SLOW_INFERENCE_MS ||
+        (this.fps > 0 && this.fps < RUNTIME_SLOW_MIN_FPS);
+      if (criticallySlow) {
+        if (this.slowRuntimeStartMs === null) {
+          this.slowRuntimeStartMs = nowMs;
+        } else if (nowMs - this.slowRuntimeStartMs >= RUNTIME_SLOW_SUSTAINED_MS) {
+          this.attemptedRuntimeBackends.add(`${this.inferenceMode}:${this.delegate}`);
+          const next = pickNextRuntimeFallback(
+            this.inferenceMode,
+            this.delegate,
+            this.attemptedRuntimeBackends,
+            {
+              mainHardwareWebGL2: supportsMainThreadWebGL2(),
+              offscreenWorker: supportsOffscreenWorkerInference(),
+            },
+          );
+          this.slowRuntimeStartMs = null;
+          if (next) {
+            void this.switchRuntimeBackend(next.mode, next.delegate);
+          }
+        }
+      } else {
+        this.slowRuntimeStartMs = null;
+      }
+    }
+  }
+
+  private async switchRuntimeBackend(
+    targetMode: 'worker' | 'main',
+    targetDelegate: 'GPU' | 'CPU',
+  ): Promise<void> {
+    if (this.runtimeFallbackInProgress || this.status !== 'ready') return;
+    this.runtimeFallbackInProgress = true;
+    this.slowRuntimeStartMs = null;
+    this.attemptedRuntimeBackends.add(`${targetMode}:${targetDelegate}`);
+
+    try {
+      this.disposeWorker();
+      if (this.landmarker) {
+        try {
+          this.landmarker.close();
+        } catch {
+          // ignore close errors
+        }
+        this.landmarker = null;
+      }
+
+      if (targetMode === 'worker') {
+        const loaderConfig = resolveModelLoaderConfig({
+          userSourceMode: this.modelSourceMode,
+        });
+        const workerAssets = await loadVisionAssets({
+          variant: 'module',
+          config: loaderConfig,
+        });
+        const ok = await this.tryInitWorker(workerAssets, [targetDelegate]);
+        if (!ok) {
+          throw new Error(`Worker ${targetDelegate} 初始化失败`);
+        }
+        this.modelSourceLabel = workerAssets.sourceLabel;
+        this.modelFromCache = workerAssets.fromCache;
+        this.inferenceMode = 'worker';
+      } else {
+        const mainLoaded = await this.initMainThreadLandmarker(undefined, [targetDelegate]);
+        this.landmarker = mainLoaded.landmarker;
+        this.modelSourceLabel = mainLoaded.sourceLabel;
+        this.modelFromCache = mainLoaded.fromCache;
+        this.inferenceMode = 'main';
+      }
+
+      if (this.status !== 'ready') return;
+
+      this.lastVideoTime = -1;
+      this.lastMainTimestampMs = 0;
+      this.lastInferenceResultMs = 0;
+      this.lastFpsUpdate = performance.now();
+      this.frameCounter = 0;
+      this.visionSampleCount = 0;
+      this.inferenceMs = 0;
+      this.fps = 0;
+      this.workerInFlight = false;
+      this.adaptive.reset();
+
+      const modeBadge = this.inferenceMode === 'worker' ? 'Worker' : '主线程';
+      this.setStatus('ready', `体感就绪 (${modeBadge} ${this.delegate} · 已自动切换加速)`);
+    } catch {
+      // 切换失败时保底回到主线程 CPU，确保不中断游玩
+      if (!this.workerReady && !this.landmarker && this.status === 'ready') {
+        try {
+          const fallback = await this.initMainThreadLandmarker(undefined, ['CPU']);
+          this.landmarker = fallback.landmarker;
+          this.modelSourceLabel = fallback.sourceLabel;
+          this.modelFromCache = fallback.fromCache;
+          this.inferenceMode = 'main';
+        } catch {
+          this.setStatus('error', '手势推理切换失败，请点击重试或使用鼠标继续');
+        }
+      }
+    } finally {
+      this.runtimeFallbackInProgress = false;
     }
   }
 

@@ -474,6 +474,7 @@ function updateHud(snap: HudSnapshot): void {
   if (tracker.getStatus() === 'ready') {
     statusDotEl.className = 'status-dot';
     const modeTag = d.inferenceMode === 'worker' ? 'Worker' : '主线程';
+    const delegateTag = d.delegate !== 'none' ? ` ${d.delegate}` : '';
     const tierSuffix = d.adaptiveTierLevel > 0 ? ` · ${d.adaptiveTierLabel}` : '';
     if (d.lightingStatus === 'dark') {
       statusDotEl.classList.add('warn');
@@ -483,7 +484,7 @@ function updateHud(snap: HudSnapshot): void {
       statusTextEl.textContent = `手部偏远 (${d.fps} FPS) · 建议靠近摄像头`;
     } else {
       statusDotEl.classList.add('ready');
-      statusTextEl.textContent = `体感就绪 (${modeTag} · ${d.fps} FPS · ${d.inferenceMs}ms${tierSuffix})`;
+      statusTextEl.textContent = `体感就绪 (${modeTag}${delegateTag} · ${d.fps} FPS · ${d.inferenceMs}ms${tierSuffix})`;
     }
   }
 
