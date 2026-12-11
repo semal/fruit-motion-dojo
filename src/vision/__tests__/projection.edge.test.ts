@@ -156,15 +156,15 @@ describe('握拳迟滞状态机边界', () => {
     expect(open.gesture).toBe('blade');
   });
 
-  it('握拳锚点取掌心中指近节，刃模式锚点偏向食指指尖', () => {
+  it('握拳锚点取掌心中指近节，刃模式锚点位于食指与中指指尖之间', () => {
     const fist = analyzeHandPose(makeThreeCurledHand(), 'blade');
     expect(fist.anchorX).toBeCloseTo(makeThreeCurledHand()[9].x, 6);
     expect(fist.anchorY).toBeCloseTo(makeThreeCurledHand()[9].y, 6);
 
     const blade = analyzeHandPose(makeOpenHand(), 'blade');
     const pts = makeOpenHand();
-    expect(blade.anchorX).toBeCloseTo(pts[8].x * 0.78 + pts[7].x * 0.22, 6);
-    expect(blade.anchorY).toBeCloseTo(pts[8].y * 0.78 + pts[7].y * 0.22, 6);
+    expect(blade.anchorX).toBeCloseTo((pts[8].x + pts[12].x) * 0.5, 6);
+    expect(blade.anchorY).toBeCloseTo((pts[8].y + pts[12].y) * 0.5, 6);
   });
 });
 

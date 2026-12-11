@@ -134,10 +134,10 @@ export function analyzeHandPose(
   }
 
   // 锚点选择：
-  // - 握拳护盾：取掌心中心 (#9 与 #0 中点偏掌心)
-  // - 刀刃模式：取食指指尖 (#8) 78% + 食指远节 (#7) 22% 加权，大幅压低高速挥动时的指尖抖动
-  const anchorX = gesture === 'fist' ? midMcp.x : lms[8].x * 0.78 + lms[7].x * 0.22;
-  const anchorY = gesture === 'fist' ? midMcp.y : lms[8].y * 0.78 + lms[7].y * 0.22;
+  // - 握拳状态：取掌心中心 (#9 中指近节)
+  // - 刀刃模式：取食指指尖 (#8) 与中指指尖 (#12) 的中点，将刀刃定位在食指和中指之间
+  const anchorX = gesture === 'fist' ? midMcp.x : (lms[8].x + lms[12].x) * 0.5;
+  const anchorY = gesture === 'fist' ? midMcp.y : (lms[8].y + lms[12].y) * 0.5;
 
   return {
     gesture,
