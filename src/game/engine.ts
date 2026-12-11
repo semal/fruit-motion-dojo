@@ -310,7 +310,7 @@ export class GameEngine {
       {
         id: 'start_classic',
         label: '经典模式',
-        sublabel: '3 命 · 躲避或握拳弹飞炸弹',
+        sublabel: '3 命 · 躲避炸弹，专注切水果',
         kind: 'watermelon',
         x: this.width * 0.5 - spreadTop,
         y: cyTop,
@@ -604,15 +604,11 @@ export class GameEngine {
       const activeSegments: ActiveSliceSegment[] = [];
 
       for (const hand of this.hands) {
-        if (hand.gesture === 'fist') {
-          this.blades.clearTrack(hand.id);
-        } else {
-          const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
-          if (seg) {
-            activeSegments.push(seg);
-            if (seg.speed > 1300) {
-              this.sound.playWhoosh(seg.speed / 1200);
-            }
+        const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
+        if (seg) {
+          activeSegments.push(seg);
+          if (seg.speed > 1300) {
+            this.sound.playWhoosh(seg.speed / 1200);
           }
         }
       }
@@ -639,13 +635,6 @@ export class GameEngine {
         this.spawnShockwave(x, y, 200, '#4ade80', 6);
         this.spawnText(x, y - 34, '⚡ 出刀速度通过!', undefined, '#4ade80', 1.15);
         this.shakeMag = Math.max(this.shakeMag, 7);
-      }
-      if (calEvent.fistPassed) {
-        const { x, y } = calEvent.fistPassed;
-        this.sound.playParry();
-        this.spawnShockwave(x, y, 220, '#ffd166', 6);
-        this.spawnSparks(x, y, '#ffd166', 24);
-        this.spawnText(x, y - 42, '✊ 弹反护盾已点亮!', undefined, '#ffe28a', 1.15);
       }
       if (calEvent.finished) {
         this.sound.playAchievement();
@@ -682,16 +671,11 @@ export class GameEngine {
     const activeSegments: ActiveSliceSegment[] = [];
 
     for (const hand of this.hands) {
-      if (hand.gesture === 'fist') {
-        this.blades.clearTrack(hand.id);
-        this.handleFistShield(hand.x, hand.y, hand.owner ?? null);
-      } else {
-        const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
-        if (seg) {
-          activeSegments.push(seg);
-          if (seg.speed > 1300) {
-            this.sound.playWhoosh(seg.speed / 1200);
-          }
+      const seg = this.blades.pushPoint(hand.id, hand.x, hand.y, nowMs, this.width);
+      if (seg) {
+        activeSegments.push(seg);
+        if (seg.speed > 1300) {
+          this.sound.playWhoosh(seg.speed / 1200);
         }
       }
     }
@@ -1266,43 +1250,6 @@ export class GameEngine {
     this.pushHud(true);
   }
 
-  private handleFistShield(hx: number, hy: number, side: PlayerSide | null = null): void {
-    if (this.state !== 'playing') return;
-    const shieldR = Math.max(50, Math.min(78, Math.min(this.width, this.height) * 0.095));
-    const creditSide = side ?? assignPlayerSide(hx, this.width);
-
-    for (const f of this.fruits) {
-      if (f.kind !== 'bomb' || f.deflected) continue;
-      if (this.mode === 'duel_pk' && f.side && f.side !== creditSide) continue;
-
-      const dx = f.x - hx;
-      const dy = f.y - hy;
-      const dist = Math.hypot(dx, dy);
-      if (dist <= f.radius + shieldR) {
-        f.deflected = true;
-        const nx = dist > 1 ? dx / dist : 0;
-        const ny = dist > 1 ? dy / dist : -1;
-        f.vx = nx * 980 + (Math.random() - 0.5) * 200;
-        f.vy = ny * 980 - 320;
-        f.angularVelocity = 16;
-
-        if (this.mode === 'duel_pk') {
-          this.dualStats(creditSide).deflectedCount++;
-        } else {
-          this.deflectedCount++;
-        }
-        this.addScore(2, this.mode === 'duel_pk' ? creditSide : null);
-
-        this.sound.playParry();
-        this.shakeMag = Math.max(this.shakeMag, 9);
-        this.spawnShockwave(f.x, f.y, 175, '#ffd166', 5);
-        this.spawnSparks(f.x, f.y, '#ffd166', 18);
-        this.spawnText(f.x, f.y - 26, '✊ 弹飞炸弹 +2!', '完美道场格挡', '#ffe28a', 1.15);
-        this.pushHud(true);
-      }
-    }
-  }
-
   private handleBombHit(bomb: FruitEntity, side: PlayerSide | null): void {
     this.sound.playExplosion();
     this.flashColor = '#ffffff';
@@ -1314,23 +1261,23 @@ export class GameEngine {
     if (this.mode === 'classic' || this.mode === 'daily' || this.mode === 'coop_guard') {
       if (this.mode === 'coop_guard') {
         this.lives = Math.max(0, this.lives - 1);
-        this.spawnText(bomb.x, bomb.y, '💥 切到炸弹 -1 命!', '握拳可弹飞 · 共守道场', '#ff6b6b', 1.25);
+        this.spawnText(bomb.x, bomb.y, '💥 切到炸弹 -1 命!', '注意躲避炸弹 · 共守道场', '#ff6b6b', 1.25);
         this.pushHud(true);
         if (this.lives <= 0) {
           this.endGame();
         }
       } else {
-        this.spawnText(bomb.x, bomb.y, '💥 切到炸弹!', '提示：握拳可弹飞炸弹', '#ff6b6b', 1.3);
+        this.spawnText(bomb.x, bomb.y, '💥 切到炸弹!', '提示：注意躲避炸弹', '#ff6b6b', 1.3);
         this.endGame();
       }
     } else if (this.mode === 'duel_pk') {
       const credit = side ?? bomb.side ?? 'p1';
       this.addScore(-5, credit);
-      this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', `${credit === 'p1' ? 'P1' : 'P2'} 握拳可弹飞`, '#ff6b6b', 1.15);
+      this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', `${credit === 'p1' ? 'P1' : 'P2'} 注意躲避炸弹`, '#ff6b6b', 1.15);
       this.pushHud(true);
     } else {
       this.addScore(-5, null);
-      this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', '握拳可弹飞炸弹！', '#ff6b6b', 1.2);
+      this.spawnText(bomb.x, bomb.y, '💥 炸弹 -5 分', '注意躲避炸弹！', '#ff6b6b', 1.2);
       this.pushHud(true);
     }
   }

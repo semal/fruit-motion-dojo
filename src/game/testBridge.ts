@@ -74,8 +74,6 @@ export interface FruitDojoTestBridge {
   setScore(score: number): void;
   setLives(lives: number): void;
   setTimeLeft(seconds: number): void;
-  /** 在指定位置模拟一次握拳护盾判定（不经过摄像头识别链路） */
-  shieldAt(x: number, y: number): void;
 }
 
 interface SpawnerInternals {
@@ -206,10 +204,6 @@ export function installTestBridge(engine: GameEngine): void {
 
     setTimeLeft(seconds: number): void {
       e.timeLeft = seconds;
-    },
-
-    shieldAt(x: number, y: number): void {
-      e.handleFistShield(x, y);
     },
   };
 

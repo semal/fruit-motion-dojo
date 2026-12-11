@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { TrackedHand, VisionDiagnostics } from '../../game/types';
-import { CalibrationGuide, FIST_HOLD_TARGET_MS } from '../calibration';
+import { CalibrationGuide } from '../calibration';
 
 function makeDiag(overrides: Partial<VisionDiagnostics> = {}): VisionDiagnostics {
   return {
@@ -35,8 +35,8 @@ function makeHand(gesture: 'blade' | 'fist', x = 640, y = 374): TrackedHand {
   };
 }
 
-describe('CalibrationGuide (3-second interactive onboarding)', () => {
-  it('completes all 3 steps smoothly: slash target -> hold fist 0.5s -> environment green light', () => {
+describe('CalibrationGuide (interactive onboarding)', () => {
+  it('completes all 2 steps smoothly: slash target -> environment green light', () => {
     const guide = new CalibrationGuide();
     guide.start(1280, 720);
     expect(guide.isActive()).toBe(true);
@@ -70,35 +70,14 @@ describe('CalibrationGuide (3-second interactive onboarding)', () => {
     expect(slashEv.slashPassed).toBeDefined();
     expect(guide.getSnapshot().slashVerified).toBe(true);
 
-    // 短暂庆祝节拍后自动进入 Step 2
+    // 短暂庆祝节拍后直接进入 Step 2 (environment)，不再有握拳护盾步骤
     for (let i = 0; i < 4; i++) {
       guide.update(100, [], [], makeDiag());
     }
-    expect(guide.getSnapshot().stage).toBe('fist');
+    expect(guide.getSnapshot().stage).toBe('environment');
     expect(guide.getSnapshot().stepIndex).toBe(2);
 
-    // Step 2: 握拳保持 0.5 秒点亮护盾（中途短暂松开只温和回退不直接归零）
-    guide.update(100, [makeHand('fist')], [], makeDiag());
-    guide.update(100, [makeHand('fist')], [], makeDiag());
-    guide.update(100, [makeHand('fist')], [], makeDiag());
-    expect(guide.getSnapshot().fistProgress).toBeCloseTo(300 / FIST_HOLD_TARGET_MS, 2);
-
-    guide.update(50, [makeHand('blade')], [], makeDiag()); // 短暂抖动
-    expect(guide.getSnapshot().fistProgress).toBeGreaterThan(0.45);
-
-    let fistPassed = false;
-    for (let i = 0; i < 4; i++) {
-      const ev = guide.update(100, [makeHand('fist')], [], makeDiag());
-      if (ev.fistPassed) {
-        fistPassed = true;
-        break;
-      }
-    }
-    expect(fistPassed).toBe(true);
-    expect(guide.getSnapshot().stage).toBe('environment');
-    expect(guide.getSnapshot().stepIndex).toBe(3);
-
-    // Step 3: 站位与光线双绿灯自动完成
+    // Step 2: 站位与光线双绿灯自动完成
     expect(guide.getSnapshot().lightCheck).toBe('green');
     expect(guide.getSnapshot().distanceCheck).toBe('green');
 
@@ -115,12 +94,12 @@ describe('CalibrationGuide (3-second interactive onboarding)', () => {
     expect(guide.getSnapshot().stage).toBe('done');
   });
 
-  it('never traps user in suboptimal lighting during Step 3', () => {
+  it('never traps user in suboptimal lighting during Step 2', () => {
     const guide = new CalibrationGuide();
     guide.start(1280, 720);
     const s = guide.getSnapshot();
 
-    // 快速走完 Step 1 & Step 2
+    // 快速走完 Step 1
     guide.update(
       16,
       [],
@@ -128,9 +107,6 @@ describe('CalibrationGuide (3-second interactive onboarding)', () => {
       makeDiag({ lightingStatus: 'dark', distanceStatus: 'too_far' }),
     );
     for (let i = 0; i < 5; i++) guide.update(100, [], [], makeDiag({ lightingStatus: 'dark', distanceStatus: 'too_far' }));
-    for (let i = 0; i < 6; i++) {
-      guide.update(100, [makeHand('fist')], [], makeDiag({ lightingStatus: 'dark', distanceStatus: 'too_far' }));
-    }
     expect(guide.getSnapshot().stage).toBe('environment');
     expect(guide.getSnapshot().lightCheck).toBe('warn');
     expect(guide.getSnapshot().distanceCheck).toBe('warn');

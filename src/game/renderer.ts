@@ -359,7 +359,7 @@ export class GameRenderer {
     for (const hand of hands) {
       if (!hand.skeleton || hand.skeleton.length < 21) continue;
       ctx.save();
-      ctx.strokeStyle = hand.gesture === 'fist' ? 'rgba(255, 209, 102, 0.7)' : 'rgba(125, 211, 252, 0.65)';
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.65)';
       ctx.lineWidth = 2.2;
       for (const [a, b] of HAND_CONNECTIONS) {
         const pa = hand.skeleton[a];
@@ -418,7 +418,7 @@ export class GameRenderer {
   }
 
   private drawCalibrationStage(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
-    const { calibration: cal, timeSec, hands, width, height } = data;
+    const { calibration: cal, timeSec, width, height } = data;
     ctx.save();
 
     if (cal.stage === 'slash' && !cal.slashVerified) {
@@ -489,47 +489,6 @@ export class GameRenderer {
       ctx.shadowColor = 'rgba(0,0,0,0.85)';
       ctx.shadowBlur = 10;
       ctx.fillText('⚡ 快速挥手斩断测试靶', cx, cy + r + 52);
-    } else if (cal.stage === 'fist') {
-      const fistHand = hands.find((h) => h.gesture === 'fist');
-      const cx = fistHand ? fistHand.x : width * 0.5;
-      const cy = fistHand ? fistHand.y : Math.max(250, height * 0.52);
-      const ringR = Math.max(66, Math.min(88, Math.min(width, height) * 0.1));
-
-      // 底圈
-      ctx.strokeStyle = 'rgba(255, 209, 102, 0.25)';
-      ctx.lineWidth = 10;
-      ctx.beginPath();
-      ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
-      ctx.stroke();
-
-      // 0.5s 充能弧
-      if (cal.fistProgress > 0.01) {
-        ctx.strokeStyle = '#ffd166';
-        ctx.lineWidth = 10;
-        ctx.lineCap = 'round';
-        ctx.shadowColor = '#f59e0b';
-        ctx.shadowBlur = 18;
-        ctx.beginPath();
-        ctx.arc(cx, cy, ringR, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * cal.fistProgress);
-        ctx.stroke();
-        ctx.shadowBlur = 0;
-      }
-
-      ctx.textAlign = 'center';
-      ctx.font = '900 40px "PingFang SC", sans-serif';
-      ctx.fillStyle = '#ffe28a';
-      ctx.fillText('✊', cx, cy + 14);
-
-      const pct = Math.round(cal.fistProgress * 100);
-      ctx.font = '800 18px "PingFang SC", sans-serif';
-      ctx.fillStyle = '#fff6e5';
-      ctx.shadowColor = 'rgba(0,0,0,0.85)';
-      ctx.shadowBlur = 8;
-      ctx.fillText(
-        pct > 0 ? `护盾点亮中 ${pct}%` : '请握紧拳头保持 0.5 秒',
-        cx,
-        cy + ringR + 36,
-      );
     } else if (cal.stage === 'environment') {
       const cx = width * 0.5;
       const cy = Math.max(250, height * 0.52);
@@ -1027,7 +986,7 @@ export class GameRenderer {
   }
 
   private drawHandIndicators(ctx: CanvasRenderingContext2D, data: RenderContextData): void {
-    const { width, height, hands, timeSec, bladeSkin } = data;
+    const { hands, bladeSkin } = data;
     const defaultSkin = BLADE_SKINS[bladeSkin] ?? BLADE_SKINS.steel;
     const dualActive = Boolean(data.dualHud);
 
@@ -1041,44 +1000,15 @@ export class GameRenderer {
       ctx.save();
       ctx.translate(hand.x, hand.y);
 
-      if (hand.gesture === 'fist') {
-        const shieldR = Math.max(46, Math.min(72, Math.min(width, height) * 0.085));
-        const grad = ctx.createRadialGradient(0, 0, shieldR * 0.2, 0, 0, shieldR);
-        grad.addColorStop(0, 'rgba(255, 224, 130, 0.35)');
-        grad.addColorStop(0.75, 'rgba(245, 158, 11, 0.22)');
-        grad.addColorStop(1, 'rgba(245, 158, 11, 0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(0, 0, shieldR, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.rotate(timeSec * 3);
-        ctx.strokeStyle = '#ffd166';
-        ctx.lineWidth = 3.5;
-        ctx.setLineDash([12, 8]);
-        ctx.beginPath();
-        ctx.arc(0, 0, shieldR * 0.88, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.rotate(-timeSec * 3);
-        ctx.setLineDash([]);
-        ctx.font = '700 13px "PingFang SC", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = '#fff3b0';
-        ctx.shadowColor = 'rgba(0,0,0,0.85)';
-        ctx.shadowBlur = 6;
-        ctx.fillText('✊ 弹反护盾', 0, shieldR + 18);
-      } else {
-        const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 20);
-        g.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
-        g.addColorStop(0.45, skin.outerColor);
-        g.addColorStop(1, 'rgba(56, 189, 248, 0)');
-        ctx.fillStyle = g;
-        ctx.globalAlpha = hand.predicted ? 0.65 : 0.95;
-        ctx.beginPath();
-        ctx.arc(0, 0, 20, 0, Math.PI * 2);
-        ctx.fill();
-      }
+      const g = ctx.createRadialGradient(0, 0, 2, 0, 0, 20);
+      g.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+      g.addColorStop(0.45, skin.outerColor);
+      g.addColorStop(1, 'rgba(56, 189, 248, 0)');
+      ctx.fillStyle = g;
+      ctx.globalAlpha = hand.predicted ? 0.65 : 0.95;
+      ctx.beginPath();
+      ctx.arc(0, 0, 20, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
   }

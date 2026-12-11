@@ -97,7 +97,8 @@ export class CalibrationGuide {
       if (this.slashVerified) {
         this.slashAdvanceRemainingMs -= safeDt;
         if (this.slashAdvanceRemainingMs <= 0) {
-          this.stage = 'fist';
+          this.stage = 'environment';
+          this.envElapsedMs = 0;
         }
         return events;
       }
@@ -204,7 +205,7 @@ export class CalibrationGuide {
 
   public getSnapshot(): CalibrationSnapshot {
     const stepIndex =
-      this.stage === 'slash' ? 1 : this.stage === 'fist' ? 2 : this.stage === 'environment' ? 3 : 0;
+      this.stage === 'slash' ? 1 : this.stage === 'environment' ? 2 : 0;
 
     let headline = '';
     let subtext = '';
@@ -212,16 +213,13 @@ export class CalibrationGuide {
     if (this.stage === 'slash') {
       headline = this.slashVerified ? '✅ 出刀速度验证通过！' : '① 挥手划过中间测试靶';
       subtext = this.slashVerified
-        ? `挥刀峰值 ${this.slashSpeedPxS} px/s · 即将进入护盾验证`
+        ? `挥刀峰值 ${this.slashSpeedPxS} px/s · 即将进入环境检测`
         : this.slowHintTimerMs > 0
           ? '再快一点挥动即可触发刀光斩断测试靶！'
           : '张开手掌或伸出食指快速划过中央西瓜靶';
-    } else if (this.stage === 'fist') {
-      headline = '② 握紧拳头保持 0.5 秒点亮护盾';
-      subtext = '对局中握拳即可激活金色护盾，安全弹飞炸弹并 +2 分';
     } else if (this.stage === 'environment') {
       const bothGreen = this.lightLevel === 'green' && this.distanceLevel === 'green';
-      headline = bothGreen ? '③ 站位与光线双绿灯 · 准备开切！' : '③ 环境体检完成 · 即将进入道场';
+      headline = bothGreen ? '② 站位与光线双绿灯 · 准备开切！' : '② 环境体检完成 · 即将进入道场';
       subtext = bothGreen ? '识别状态极佳，即将自动进入道场' : '可按下方建议微调光线或距离，随时开玩';
     }
 
