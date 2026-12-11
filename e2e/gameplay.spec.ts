@@ -69,7 +69,7 @@ test.describe('P0 · 鼠标挥砍计分', () => {
   });
 });
 
-test.describe('P0 · 炸弹风险与握拳护盾', () => {
+test.describe('P0 · 炸弹风险', () => {
   test('经典模式切中炸弹立即结算，不扣命但结束对局', async ({ page }) => {
     await gotoGame(page);
     await startGame(page, 'classic');
@@ -96,21 +96,6 @@ test.describe('P0 · 炸弹风险与握拳护盾', () => {
     const snap = await getSnapshot(page);
     expect(snap.state).toBe('playing');
     expect(snap.score).toBe(5);
-  });
-
-  test('握拳护盾弹飞炸弹：+2 分、弹飞统计 +1、对局继续', async ({ page }) => {
-    await gotoGame(page);
-    await startGame(page, 'classic');
-
-    await seedFruit(page, 'bomb', 640, 400);
-    await page.evaluate(() => window.__fruitDojo!.shieldAt(640, 400));
-    await page.waitForFunction(() => window.__fruitDojo!.getSnapshot().score === 2);
-
-    const snap = await getSnapshot(page);
-    expect(snap.state).toBe('playing');
-    expect(snap.deflectedCount).toBe(1);
-    expect(snap.fruits[0]?.deflected).toBe(true);
-    await expect(page.locator('#score-value')).toHaveText('2');
   });
 });
 

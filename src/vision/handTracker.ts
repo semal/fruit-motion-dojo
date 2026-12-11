@@ -581,7 +581,7 @@ export class HandTracker {
 
       const modeBadge = this.inferenceMode === 'worker' ? 'Worker 离屏' : '主线程';
       const cacheBadge = this.modelFromCache ? ' · 缓存秒开' : '';
-      this.setStatus('ready', `体感就绪 (${modeBadge}${cacheBadge}) · 挥手出刀 / 握拳弹飞炸弹`);
+      this.setStatus('ready', `体感就绪 (${modeBadge}${cacheBadge}) · 挥手出刀切水果`);
       return true;
     } catch (err) {
       this.stopStreamOnly();

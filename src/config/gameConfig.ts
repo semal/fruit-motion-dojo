@@ -23,7 +23,7 @@ export const MODE_META: Record<
 > = {
   classic: {
     name: '经典模式',
-    shortDesc: '3 条生命 · 躲避或握拳弹飞炸弹',
+    shortDesc: '3 条生命 · 躲避炸弹，专注切水果',
     durationSec: 0,
     hasLives: true,
     hasBombs: true,

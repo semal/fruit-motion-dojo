@@ -66,7 +66,6 @@ const btnSimSlow = document.getElementById('btn-sim-slow') as HTMLButtonElement;
 const calOverlayEl = document.getElementById('calibration-overlay') as HTMLElement;
 const calStep1El = document.getElementById('cal-step-1') as HTMLElement;
 const calStep2El = document.getElementById('cal-step-2') as HTMLElement;
-const calStep3El = document.getElementById('cal-step-3') as HTMLElement;
 const calHeadlineEl = document.getElementById('cal-headline') as HTMLElement;
 const calSubtextEl = document.getElementById('cal-subtext') as HTMLElement;
 const calLightPillEl = document.getElementById('cal-light-pill') as HTMLElement;
@@ -393,8 +392,7 @@ function updateCalibrationUi(cal: CalibrationSnapshot): void {
   if (!cal.active) return;
 
   calStep1El.className = `cal-step ${cal.slashVerified ? 'done' : cal.stepIndex === 1 ? 'active' : ''}`;
-  calStep2El.className = `cal-step ${cal.fistVerified ? 'done' : cal.stepIndex === 2 ? 'active' : ''}`;
-  calStep3El.className = `cal-step ${cal.stepIndex === 3 ? 'active' : ''}`;
+  calStep2El.className = `cal-step ${cal.stepIndex === 2 ? 'active' : ''}`;
 
   calHeadlineEl.textContent = cal.headline;
   calSubtextEl.textContent = cal.subtext;
@@ -534,7 +532,7 @@ const engine = new GameEngine(canvasEl, tracker, sound, settings, {
       updateSettings({ calibrationCompleted: true });
     }
     if (!skipped) {
-      showToast('🎯', '3 秒手势校准完成', '出刀、握拳护盾与站位光线均已就绪，开切吧！', 3600);
+      showToast('🎯', '手势校准完成', '出刀与站位光线均已就绪，开切吧！', 3600);
     }
   },
 });
