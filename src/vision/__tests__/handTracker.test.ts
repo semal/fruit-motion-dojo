@@ -2,16 +2,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // 避免在 Node 环境真正加载 MediaPipe WASM 包
 vi.mock('@mediapipe/tasks-vision', () => ({
-  FilesetResolver: { forVisionTasks: vi.fn() },
+  FilesetResolver: {
+    forVisionTasks: vi.fn(),
+    isSimdSupported: vi.fn().mockResolvedValue(true),
+  },
   HandLandmarker: { createFromOptions: vi.fn() },
 }));
 
+vi.mock('../modelLoader', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../modelLoader')>();
+  return {
+    ...actual,
+    loadVisionAssets: vi.fn(actual.loadVisionAssets),
+  };
+});
+
+import { HandLandmarker } from '@mediapipe/tasks-vision';
 import { HandMotionTracker, MAX_PREDICTION_BRIDGE_MS } from '../handMotion';
 import {
   computeEffectiveInferenceScale,
   HandTracker,
   pickNextRuntimeFallback,
+  TrackerStatus,
 } from '../handTracker';
+import { loadVisionAssets } from '../modelLoader';
 import { LandmarkLike } from '../projection';
 import {
   hasHardwareWebGL2,
@@ -465,5 +479,194 @@ describe('HandTracker worker frame dispatch', () => {
     internals.workerInFlight = false;
     tracker.detect(1050, 1280, 720);
     expect(dispatchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('HandTracker silent runtime backend switch & worker error fallback', () => {
+  beforeEach(() => {
+    vi.stubGlobal('HTMLMediaElement', { HAVE_CURRENT_DATA: 2 });
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn(() => 'blob:mock'),
+      revokeObjectURL: vi.fn(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  function mockAssetsAndLandmarker(closeSpy = vi.fn()) {
+    vi.mocked(loadVisionAssets).mockImplementation(async (opts) => {
+      // Simulate real loadVisionAssets calling onProgress if provided (which used to deadlock status='loading' at 96%)
+      opts.onProgress?.({
+        phase: 'initializing',
+        percent: 96,
+        loadedBytes: 18_400_000,
+        totalBytes: 18_400_000,
+        currentAssetLabel: '手势识别引擎',
+        sourceLabel: '本地缓存 + npmmirror 国内镜像',
+        fromCache: false,
+        message: '模型下载完成 (18.40 MB)，正在初始化推理引擎...',
+      });
+      return {
+        variant: opts.variant,
+        wasmLoaderBuffer: new ArrayBuffer(8),
+        wasmBinaryBuffer: new ArrayBuffer(8),
+        modelBuffer: new ArrayBuffer(8),
+        fromCache: false,
+        sourceLabel: '本地缓存 + npmmirror 国内镜像',
+        totalBytes: 18_400_000,
+        loadDurationMs: 100,
+      };
+    });
+
+    vi.mocked(HandLandmarker.createFromOptions).mockResolvedValue({
+      detectForVideo: vi.fn(() => ({ landmarks: [] })),
+      close: closeSpy,
+      setOptions: vi.fn(),
+    } as unknown as HandLandmarker);
+  }
+
+  it('switchRuntimeBackend(main, GPU) stays ready without reopening model loader modal or deadlocking at 96%', async () => {
+    mockAssetsAndLandmarker();
+
+    const fakeVideo: FakeVideo = {
+      readyState: 4,
+      videoWidth: 640,
+      videoHeight: 480,
+      currentTime: 1.0,
+      srcObject: {},
+      play: async () => {},
+    };
+    const statusHistory: TrackerStatus[] = [];
+    const progressEvents: unknown[] = [];
+    const tracker = new HandTracker(fakeVideo as unknown as HTMLVideoElement, {
+      onStatusChange: (s) => statusHistory.push(s),
+      onModelProgress: (p) => progressEvents.push(p),
+    });
+
+    const workerTerminate = vi.fn();
+    const internals = tracker as unknown as {
+      status: TrackerStatus;
+      stream: unknown;
+      inferenceMode: string;
+      delegate: string;
+      worker: { postMessage: () => void; terminate: () => void } | null;
+      workerReady: boolean;
+      switchRuntimeBackend: (mode: 'worker' | 'main', delegate: 'GPU' | 'CPU') => Promise<void>;
+    };
+    internals.status = 'ready';
+    internals.stream = {};
+    internals.inferenceMode = 'worker';
+    internals.delegate = 'GPU';
+    internals.worker = { postMessage: vi.fn(), terminate: workerTerminate };
+    internals.workerReady = true;
+
+    await internals.switchRuntimeBackend('main', 'GPU');
+
+    expect(progressEvents).toHaveLength(0);
+    expect(statusHistory).not.toContain('loading');
+    expect(tracker.getStatus()).toBe('ready');
+    expect(tracker.getInferenceMode()).toBe('main');
+    expect(tracker.getDiagnostics().delegate).toBe('GPU');
+    expect(workerTerminate).toHaveBeenCalledTimes(1);
+  });
+
+  it('fallbackFromRuntimeWorkerError switches silently to main thread without sticking modal at 96%', async () => {
+    mockAssetsAndLandmarker();
+
+    const fakeVideo: FakeVideo = {
+      readyState: 4,
+      videoWidth: 640,
+      videoHeight: 480,
+      currentTime: 1.0,
+      srcObject: {},
+      play: async () => {},
+    };
+    const progressEvents: unknown[] = [];
+    const statusHistory: TrackerStatus[] = [];
+    const tracker = new HandTracker(fakeVideo as unknown as HTMLVideoElement, {
+      onStatusChange: (s) => statusHistory.push(s),
+      onModelProgress: (p) => progressEvents.push(p),
+    });
+
+    const internals = tracker as unknown as {
+      status: TrackerStatus;
+      stream: unknown;
+      inferenceMode: string;
+      delegate: string;
+      fallbackFromRuntimeWorkerError: () => Promise<void>;
+    };
+    internals.status = 'ready';
+    internals.stream = {};
+    internals.inferenceMode = 'worker';
+    internals.delegate = 'GPU';
+
+    await internals.fallbackFromRuntimeWorkerError();
+
+    expect(progressEvents).toHaveLength(0);
+    expect(statusHistory).not.toContain('loading');
+    expect(tracker.getStatus()).toBe('ready');
+    expect(tracker.getInferenceMode()).toBe('main');
+  });
+
+  it('closes newly created landmarker if stop() is called while switchRuntimeBackend is in-flight', async () => {
+    const closeSpy = vi.fn();
+    let resolveCreate!: (lm: HandLandmarker) => void;
+    vi.mocked(loadVisionAssets).mockResolvedValue({
+      variant: 'simd',
+      wasmLoaderBuffer: new ArrayBuffer(8),
+      wasmBinaryBuffer: new ArrayBuffer(8),
+      modelBuffer: new ArrayBuffer(8),
+      fromCache: true,
+      sourceLabel: '本地缓存',
+      totalBytes: 100,
+      loadDurationMs: 10,
+    });
+    vi.mocked(HandLandmarker.createFromOptions).mockImplementation(
+      () =>
+        new Promise<HandLandmarker>((resolve) => {
+          resolveCreate = resolve;
+        }),
+    );
+
+    const fakeVideo: FakeVideo = {
+      readyState: 4,
+      videoWidth: 640,
+      videoHeight: 480,
+      currentTime: 1.0,
+      srcObject: {},
+      play: async () => {},
+    };
+    const tracker = new HandTracker(fakeVideo as unknown as HTMLVideoElement);
+    const internals = tracker as unknown as {
+      status: TrackerStatus;
+      stream: { getTracks: () => Array<{ stop: () => void }> } | null;
+      inferenceMode: string;
+      delegate: string;
+      switchRuntimeBackend: (mode: 'worker' | 'main', delegate: 'GPU' | 'CPU') => Promise<void>;
+    };
+    internals.status = 'ready';
+    internals.stream = { getTracks: () => [{ stop: vi.fn() }] };
+    internals.inferenceMode = 'worker';
+    internals.delegate = 'GPU';
+
+    const switchPromise = internals.switchRuntimeBackend('main', 'GPU');
+    // Wait a microtask for createFromOptions to be invoked
+    await Promise.resolve();
+    await Promise.resolve();
+
+    tracker.stop();
+    resolveCreate({
+      detectForVideo: vi.fn(),
+      close: closeSpy,
+      setOptions: vi.fn(),
+    } as unknown as HandLandmarker);
+
+    await switchPromise;
+
+    expect(tracker.getStatus()).toBe('idle');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 });

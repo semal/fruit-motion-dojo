@@ -31,6 +31,7 @@ import {
 } from './workerProtocol';
 
 const WORKER_INIT_TIMEOUT_MS = 20_000;
+const MAIN_INIT_TIMEOUT_MS = 20_000;
 const WORKER_FIRST_FRAME_WATCHDOG_MS = 12_000;
 const WORKER_FRAME_WATCHDOG_MS = 3_000;
 const SIMULATED_SLOW_DELAY_MS = 34;
@@ -134,6 +135,7 @@ export class HandTracker {
   private workerFrameSentMs = 0;
   private workerFallbackTriggered = false;
   private runtimeFallbackInProgress = false;
+  private runtimeGeneration = 0;
   private attemptedRuntimeBackends = new Set<string>();
   private slowRuntimeStartMs: number | null = null;
 
@@ -336,6 +338,7 @@ export class HandTracker {
    * 释放已加载的 Worker 与主线程模型实例（如清理缓存后强制重新加载验证）。
    */
   public resetLoadedRuntime(): void {
+    this.runtimeGeneration++;
     this.disposeWorker();
     if (this.landmarker) {
       try {
@@ -476,6 +479,7 @@ export class HandTracker {
       this.motion.reset();
       this.workerFallbackTriggered = false;
       this.runtimeFallbackInProgress = false;
+      this.runtimeGeneration++;
       this.attemptedRuntimeBackends.clear();
       this.slowRuntimeStartMs = null;
 
@@ -510,9 +514,12 @@ export class HandTracker {
             // Worker 仅支持 CPU（通常 3-6 FPS），若主线程支持 WebGL2 GPU 则优先切至主线程 GPU
             try {
               this.setStatus('loading', 'Worker 未启用 GPU，正在切换主线程 GPU 加速...');
-              const mainLoaded = await this.initMainThreadLandmarker(abortController.signal, ['GPU']);
+              const mainLoaded = await this.initMainThreadLandmarker(abortController.signal, ['GPU'], {
+                reportProgress: false,
+              });
               this.disposeWorker();
               this.landmarker = mainLoaded.landmarker;
+              this.delegate = mainLoaded.delegate;
               this.modelSourceLabel = mainLoaded.sourceLabel;
               this.modelFromCache = mainLoaded.fromCache;
               this.inferenceMode = 'main';
@@ -528,6 +535,7 @@ export class HandTracker {
             this.setStatus('loading', '离屏 Worker 不可用，自动回退主线程加载手势模型...');
             const mainLoaded = await this.initMainThreadLandmarker(abortController.signal);
             this.landmarker = mainLoaded.landmarker;
+            this.delegate = mainLoaded.delegate;
             this.modelSourceLabel = mainLoaded.sourceLabel;
             this.modelFromCache = mainLoaded.fromCache;
             this.inferenceMode = 'main';
@@ -535,6 +543,7 @@ export class HandTracker {
         } else {
           const mainLoaded = await this.initMainThreadLandmarker(abortController.signal);
           this.landmarker = mainLoaded.landmarker;
+          this.delegate = mainLoaded.delegate;
           this.modelSourceLabel = mainLoaded.sourceLabel;
           this.modelFromCache = mainLoaded.fromCache;
           this.inferenceMode = 'main';
@@ -724,18 +733,32 @@ export class HandTracker {
   private async fallbackFromRuntimeWorkerError(): Promise<void> {
     if (this.workerFallbackTriggered || this.status !== 'ready') return;
     this.workerFallbackTriggered = true;
+    const gen = this.runtimeGeneration;
     this.disposeWorker();
     try {
       if (!this.landmarker) {
-        const loaded = await this.initMainThreadLandmarker();
+        const loaded = await this.initMainThreadLandmarker(undefined, undefined, {
+          reportProgress: false,
+        });
+        if (gen !== this.runtimeGeneration || this.status !== 'ready') {
+          try {
+            loaded.landmarker.close();
+          } catch {
+            // ignore close errors
+          }
+          return;
+        }
         this.landmarker = loaded.landmarker;
+        this.delegate = loaded.delegate;
         this.modelSourceLabel = loaded.sourceLabel;
         this.modelFromCache = loaded.fromCache;
       }
       this.inferenceMode = 'main';
       this.setStatus('ready', '离屏 Worker 异常，已无感切换至主线程推理');
     } catch {
-      this.setStatus('error', '手势推理中断，请点击重试或使用鼠标继续');
+      if (gen === this.runtimeGeneration && this.status === 'ready') {
+        this.setStatus('error', '手势推理中断，请点击重试或使用鼠标继续');
+      }
     }
   }
 
@@ -756,7 +779,14 @@ export class HandTracker {
   private async initMainThreadLandmarker(
     signal?: AbortSignal,
     delegates?: readonly ('GPU' | 'CPU')[],
-  ): Promise<{ landmarker: HandLandmarker; sourceLabel: string; fromCache: boolean }> {
+    options?: { reportProgress?: boolean },
+  ): Promise<{
+    landmarker: HandLandmarker;
+    delegate: 'GPU' | 'CPU';
+    sourceLabel: string;
+    fromCache: boolean;
+  }> {
+    const reportProgress = options?.reportProgress ?? true;
     const resolvedDelegates: readonly ('GPU' | 'CPU')[] =
       delegates && delegates.length > 0
         ? delegates
@@ -773,7 +803,7 @@ export class HandTracker {
       variant,
       config: loaderConfig,
       signal,
-      onProgress: (p) => this.emitModelProgress(p),
+      onProgress: reportProgress ? (p) => this.emitModelProgress(p) : undefined,
     });
 
     let lastErr: unknown;
@@ -784,8 +814,10 @@ export class HandTracker {
       const wasmBlobUrl = URL.createObjectURL(
         new Blob([assets.wasmBinaryBuffer], { type: 'application/wasm' }),
       );
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      let timedOut = false;
       try {
-        const lm = await HandLandmarker.createFromOptions(
+        const createPromise = HandLandmarker.createFromOptions(
           {
             wasmLoaderPath: loaderBlobUrl,
             wasmBinaryPath: wasmBlobUrl,
@@ -802,15 +834,35 @@ export class HandTracker {
             minTrackingConfidence: 0.42,
           },
         );
-        this.delegate = delegate;
+        void createPromise.then(
+          (lateLm) => {
+            if (timedOut) {
+              try {
+                lateLm.close();
+              } catch {
+                // ignore close errors
+              }
+            }
+          },
+          () => {},
+        );
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            timedOut = true;
+            reject(new Error(`主线程 ${delegate} 推理引擎初始化超时`));
+          }, MAIN_INIT_TIMEOUT_MS);
+        });
+        const lm = await Promise.race([createPromise, timeoutPromise]);
         return {
           landmarker: lm,
+          delegate,
           sourceLabel: assets.sourceLabel,
           fromCache: assets.fromCache,
         };
       } catch (e) {
         lastErr = e;
       } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
         URL.revokeObjectURL(loaderBlobUrl);
         URL.revokeObjectURL(wasmBlobUrl);
       }
@@ -829,6 +881,7 @@ export class HandTracker {
   }
 
   public stop(): void {
+    this.runtimeGeneration++;
     this.cancelLoading();
     this.stopStreamOnly();
     this.workerInFlight = false;
@@ -1105,8 +1158,9 @@ export class HandTracker {
     this.runtimeFallbackInProgress = true;
     this.slowRuntimeStartMs = null;
     this.attemptedRuntimeBackends.add(`${targetMode}:${targetDelegate}`);
+    const gen = this.runtimeGeneration;
 
-    try {
+    const disposeCurrentBackend = () => {
       this.disposeWorker();
       if (this.landmarker) {
         try {
@@ -1116,7 +1170,9 @@ export class HandTracker {
         }
         this.landmarker = null;
       }
+    };
 
+    try {
       if (targetMode === 'worker') {
         const loaderConfig = resolveModelLoaderConfig({
           userSourceMode: this.modelSourceMode,
@@ -1125,7 +1181,14 @@ export class HandTracker {
           variant: 'module',
           config: loaderConfig,
         });
+        if (gen !== this.runtimeGeneration || this.status !== 'ready') return;
+
+        disposeCurrentBackend();
         const ok = await this.tryInitWorker(workerAssets, [targetDelegate]);
+        if (gen !== this.runtimeGeneration || this.status !== 'ready') {
+          this.disposeWorker();
+          return;
+        }
         if (!ok) {
           throw new Error(`Worker ${targetDelegate} 初始化失败`);
         }
@@ -1133,14 +1196,24 @@ export class HandTracker {
         this.modelFromCache = workerAssets.fromCache;
         this.inferenceMode = 'worker';
       } else {
-        const mainLoaded = await this.initMainThreadLandmarker(undefined, [targetDelegate]);
+        const mainLoaded = await this.initMainThreadLandmarker(undefined, [targetDelegate], {
+          reportProgress: false,
+        });
+        if (gen !== this.runtimeGeneration || this.status !== 'ready') {
+          try {
+            mainLoaded.landmarker.close();
+          } catch {
+            // ignore close errors
+          }
+          return;
+        }
+        disposeCurrentBackend();
         this.landmarker = mainLoaded.landmarker;
+        this.delegate = mainLoaded.delegate;
         this.modelSourceLabel = mainLoaded.sourceLabel;
         this.modelFromCache = mainLoaded.fromCache;
         this.inferenceMode = 'main';
       }
-
-      if (this.status !== 'ready') return;
 
       this.lastVideoTime = -1;
       this.lastMainTimestampMs = 0;
@@ -1156,16 +1229,34 @@ export class HandTracker {
       const modeBadge = this.inferenceMode === 'worker' ? 'Worker' : '主线程';
       this.setStatus('ready', `体感就绪 (${modeBadge} ${this.delegate} · 已自动切换加速)`);
     } catch {
-      // 切换失败时保底回到主线程 CPU，确保不中断游玩
-      if (!this.workerReady && !this.landmarker && this.status === 'ready') {
+      // 切换失败时：若原后端仍在运行则保持继续工作，否则保底回到主线程 CPU
+      if (
+        !this.workerReady &&
+        !this.landmarker &&
+        gen === this.runtimeGeneration &&
+        this.status === 'ready'
+      ) {
         try {
-          const fallback = await this.initMainThreadLandmarker(undefined, ['CPU']);
+          const fallback = await this.initMainThreadLandmarker(undefined, ['CPU'], {
+            reportProgress: false,
+          });
+          if (gen !== this.runtimeGeneration || this.status !== 'ready') {
+            try {
+              fallback.landmarker.close();
+            } catch {
+              // ignore close errors
+            }
+            return;
+          }
           this.landmarker = fallback.landmarker;
+          this.delegate = fallback.delegate;
           this.modelSourceLabel = fallback.sourceLabel;
           this.modelFromCache = fallback.fromCache;
           this.inferenceMode = 'main';
         } catch {
-          this.setStatus('error', '手势推理切换失败，请点击重试或使用鼠标继续');
+          if (gen === this.runtimeGeneration && this.status === 'ready') {
+            this.setStatus('error', '手势推理切换失败，请点击重试或使用鼠标继续');
+          }
         }
       }
     } finally {
