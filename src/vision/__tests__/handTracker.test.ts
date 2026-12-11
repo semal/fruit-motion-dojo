@@ -218,8 +218,27 @@ describe('HandMotionTracker 运动模糊丢帧预测（95ms 桥接窗口）', ()
 });
 
 describe('HandMotionTracker 双手交叉 ID 稳定性（槽位近邻分配）', () => {
+  it('默认单手模式下仅追踪 1 只手，切换为双手后输出 2 只手', () => {
+    const motion = new HandMotionTracker('medium', 'exact');
+    expect(motion.getMaxHands()).toBe(1);
+    const single = ingest(motion, 1000, [
+      detection(handAtMirroredX(0.25)),
+      detection(handAtMirroredX(0.75)),
+    ]);
+    expect(single.hands).toHaveLength(1);
+    expect(single.hands[0].id).toBe('hand-0');
+
+    motion.setMaxHands(2);
+    const dual = ingest(motion, 1016, [
+      detection(handAtMirroredX(0.25)),
+      detection(handAtMirroredX(0.75)),
+    ]);
+    expect(dual.hands).toHaveLength(2);
+  });
+
   it('双手相向移动且检测数组顺序互换时，hand-0 / hand-1 跟随空间近邻不漂移', () => {
     const motion = new HandMotionTracker('medium', 'exact');
+    motion.setMaxHands(2);
     const first = ingest(motion, 1000, [
       detection(handAtMirroredX(0.25)),
       detection(handAtMirroredX(0.75)),
@@ -242,6 +261,7 @@ describe('HandMotionTracker 双手交叉 ID 稳定性（槽位近邻分配）', 
 
   it('单帧完全交叉时槽位分配仍是候选的一一映射（不复制、不丢失）', () => {
     const motion = new HandMotionTracker('medium', 'exact');
+    motion.setMaxHands(2);
     const crossed = ingest(motion, 1000, [
       detection(handAtMirroredX(0.65)),
       detection(handAtMirroredX(0.35)),
@@ -257,6 +277,7 @@ describe('HandMotionTracker 双手交叉 ID 稳定性（槽位近邻分配）', 
 
   it('单手中断 450ms 内吸附最近活跃槽位，超时后回落到 hand-0', () => {
     const motion = new HandMotionTracker('medium', 'exact');
+    motion.setMaxHands(2);
     ingest(motion, 1000, [
       detection(handAtMirroredX(0.25)),
       detection(handAtMirroredX(0.75)),

@@ -9,6 +9,7 @@ import {
   BladeSkinId,
   CalibrationSnapshot,
   DojoThemeId,
+  HandTrackingMode,
   HudSnapshot,
   InferenceThreadMode,
   MappingMode,
@@ -120,6 +121,7 @@ const helpModal = document.getElementById('help-modal') as HTMLElement;
 
 const segSensitivity = document.getElementById('seg-sensitivity') as HTMLElement;
 const segMapping = document.getElementById('seg-mapping') as HTMLElement;
+const segHandMode = document.getElementById('seg-hand-mode') as HTMLElement;
 const segQuality = document.getElementById('seg-quality') as HTMLElement;
 const segSkin = document.getElementById('seg-skin') as HTMLElement;
 const segDojoTheme = document.getElementById('seg-dojo-theme') as HTMLElement;
@@ -621,6 +623,7 @@ function syncSettingsUi(): void {
 
   markSegSelected(segSensitivity, settings.sensitivity);
   markSegSelected(segMapping, settings.mappingMode);
+  markSegSelected(segHandMode, settings.handTrackingMode ?? 'single');
   markSegSelected(segQuality, settings.quality);
   markSegSelected(segSkin, settings.bladeSkin);
   markSegSelected(segDojoTheme, settings.dojoTheme ?? 'classic');
@@ -865,6 +868,11 @@ segSensitivity.addEventListener('click', (e) => {
 segMapping.addEventListener('click', (e) => {
   const val = (e.target as HTMLElement).closest('button')?.dataset.val as MappingMode | undefined;
   if (val) updateSettings({ mappingMode: val });
+});
+
+segHandMode.addEventListener('click', (e) => {
+  const val = (e.target as HTMLElement).closest('button')?.dataset.val as HandTrackingMode | undefined;
+  if (val) updateSettings({ handTrackingMode: val });
 });
 
 segQuality.addEventListener('click', (e) => {

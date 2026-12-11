@@ -159,6 +159,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   sensitivity: 'medium',
   quality: 'balanced',
   mappingMode: 'exact',
+  handTrackingMode: 'single',
   volume: 0.85,
   muted: false,
   bgmVolume: 0.55,

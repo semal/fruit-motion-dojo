@@ -45,7 +45,7 @@ export class HandMotionTracker {
   private mappingMode: MappingMode = 'exact';
   private sensitivity: SensitivityLevel = 'medium';
   private includeSkeleton = false;
-  private maxHands = 2;
+  private maxHands = 1;
   private slots: HandSlot[];
   private lastOutput: TrackedHand[] = [];
   private distanceStatus: VisionDiagnostics['distanceStatus'] = 'none';
@@ -53,7 +53,7 @@ export class HandMotionTracker {
   constructor(sensitivity: SensitivityLevel = 'medium', mappingMode: MappingMode = 'exact') {
     this.sensitivity = sensitivity;
     this.mappingMode = mappingMode;
-    this.slots = this.buildSlots(2);
+    this.slots = this.buildSlots(1);
   }
 
   private buildSlots(count: number): HandSlot[] {
@@ -89,9 +89,9 @@ export class HandMotionTracker {
   }
 
   /**
-   * 动态切换追踪槽位数（单人 2 / 双人 4）。保留已有槽位的滤波器状态，避免切换瞬间刀光断裂。
+   * 动态切换追踪槽位数（单人单手 1 / 单人双手 2 / 双人 4）。保留已有槽位的滤波器状态，避免切换瞬间刀光断裂。
    */
-  public setMaxHands(count: 2 | 4): void {
+  public setMaxHands(count: 1 | 2 | 4): void {
     if (count === this.maxHands) return;
     this.maxHands = count;
     if (count > this.slots.length) {
