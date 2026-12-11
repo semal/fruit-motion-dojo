@@ -13,6 +13,7 @@ export type WorkerRequest =
       modelBuffer: ArrayBuffer;
       numHands: number;
       minConfidence: number;
+      delegates?: readonly ('GPU' | 'CPU')[];
     }
   | {
       type: 'setNumHands';
@@ -50,6 +51,52 @@ export type WorkerResponse =
       message: string;
       fatal?: boolean;
     };
+
+const SOFTWARE_WEBGL_RENDERER_RE =
+  /swiftshader|llvmpipe|softpipe|software|basic render|mesa offscreen|subzero|virtualbox|vmware/i;
+
+/**
+ * 判断 WebGL 渲染器字符串是否属于纯软件渲染（如 SwiftShader / llvmpipe）。
+ * 软件 WebGL 运行 MediaPipe GPU Delegate 通常仅 3–10 FPS 且首帧冻结 5s+，
+ * 远慢于 WASM SIMD CPU Delegate（~40–48 FPS）。
+ */
+export function isSoftwareWebGLRenderer(renderer: string): boolean {
+  return SOFTWARE_WEBGL_RENDERER_RE.test(renderer);
+}
+
+/**
+ * 检测给定画布是否具备真实硬件加速的 WebGL2 上下文。
+ * 通过 `failIfMajorPerformanceCaveat: true` + `UNMASKED_RENDERER_WEBGL` 双重校验过滤软件 WebGL。
+ */
+export function hasHardwareWebGL2(
+  canvas: HTMLCanvasElement | OffscreenCanvas,
+): boolean {
+  try {
+    const gl = canvas.getContext('webgl2', {
+      failIfMajorPerformanceCaveat: true,
+    }) as WebGL2RenderingContext | null;
+    if (!gl) return false;
+
+    let renderer = '';
+    try {
+      const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+      const raw = debugInfo
+        ? gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter(gl.RENDERER);
+      renderer = typeof raw === 'string' ? raw : '';
+    } catch {
+      // ignore parameter read errors
+    }
+
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    if (renderer && isSoftwareWebGLRenderer(renderer)) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 检测浏览器是否支持 OffscreenCanvas + ImageBitmap + Web Worker 离屏推理。

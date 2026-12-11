@@ -7,9 +7,17 @@ vi.mock('@mediapipe/tasks-vision', () => ({
 }));
 
 import { HandMotionTracker, MAX_PREDICTION_BRIDGE_MS } from '../handMotion';
-import { computeEffectiveInferenceScale, HandTracker } from '../handTracker';
+import {
+  computeEffectiveInferenceScale,
+  HandTracker,
+  pickNextRuntimeFallback,
+} from '../handTracker';
 import { LandmarkLike } from '../projection';
-import { RawHandDetection } from '../workerProtocol';
+import {
+  hasHardwareWebGL2,
+  isSoftwareWebGLRenderer,
+  RawHandDetection,
+} from '../workerProtocol';
 
 interface FakeVideo {
   readyState: number;
@@ -319,5 +327,143 @@ describe('computeEffectiveInferenceScale', () => {
     expect(computeEffectiveInferenceScale(640, 1.0, 'GPU')).toBe(1.0);
     expect(computeEffectiveInferenceScale(1280, 1.0, 'GPU')).toBe(0.5);
     expect(computeEffectiveInferenceScale(640, 0.75, 'GPU')).toBe(0.75);
+  });
+});
+
+describe('software WebGL detection', () => {
+  it('detects common software WebGL renderer strings and accepts hardware GPUs', () => {
+    expect(
+      isSoftwareWebGLRenderer(
+        'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0)), SwiftShader driver)',
+      ),
+    ).toBe(true);
+    expect(isSoftwareWebGLRenderer('llvmpipe (LLVM 15.0.7, 256 bits)')).toBe(true);
+    expect(isSoftwareWebGLRenderer('ANGLE (Microsoft Basic Render Driver)')).toBe(true);
+    expect(
+      isSoftwareWebGLRenderer('ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro)'),
+    ).toBe(false);
+    expect(
+      isSoftwareWebGLRenderer('ANGLE (NVIDIA, NVIDIA GeForce RTX 4070 Direct3D11)'),
+    ).toBe(false);
+  });
+
+  it('hasHardwareWebGL2 rejects caveat-failing or software-backed contexts and accepts hardware', () => {
+    const caveatNullCanvas = {
+      getContext: vi.fn().mockReturnValue(null),
+    } as unknown as HTMLCanvasElement;
+    expect(hasHardwareWebGL2(caveatNullCanvas)).toBe(false);
+
+    const loseContext = vi.fn();
+    const softwareCanvas = {
+      getContext: vi.fn().mockReturnValue({
+        RENDERER: 0x1f01,
+        getExtension: (name: string) => {
+          if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 };
+          if (name === 'WEBGL_lose_context') return { loseContext };
+          return null;
+        },
+        getParameter: () => 'Google SwiftShader',
+      }),
+    } as unknown as HTMLCanvasElement;
+    expect(hasHardwareWebGL2(softwareCanvas)).toBe(false);
+    expect(loseContext).toHaveBeenCalledTimes(1);
+
+    const hardwareCanvas = {
+      getContext: vi.fn().mockReturnValue({
+        RENDERER: 0x1f01,
+        getExtension: (name: string) => {
+          if (name === 'WEBGL_debug_renderer_info') return { UNMASKED_RENDERER_WEBGL: 0x9246 };
+          if (name === 'WEBGL_lose_context') return { loseContext: vi.fn() };
+          return null;
+        },
+        getParameter: () => 'ANGLE (Apple, ANGLE Metal Renderer: Apple M1 Pro)',
+      }),
+    } as unknown as HTMLCanvasElement;
+    expect(hasHardwareWebGL2(hardwareCanvas)).toBe(true);
+  });
+});
+
+describe('pickNextRuntimeFallback', () => {
+  it('walks worker:GPU -> main:GPU -> worker:CPU -> main:CPU -> null without repeating', () => {
+    const caps = { mainHardwareWebGL2: true, offscreenWorker: true };
+    const attempted = new Set<string>(['worker:GPU']);
+
+    const step1 = pickNextRuntimeFallback('worker', 'GPU', attempted, caps);
+    expect(step1).toEqual({ mode: 'main', delegate: 'GPU' });
+
+    attempted.add('main:GPU');
+    const step2 = pickNextRuntimeFallback('main', 'GPU', attempted, caps);
+    expect(step2).toEqual({ mode: 'worker', delegate: 'CPU' });
+
+    attempted.add('worker:CPU');
+    const step3 = pickNextRuntimeFallback('worker', 'CPU', attempted, caps);
+    expect(step3).toBeNull();
+  });
+
+  it('skips main:GPU when main thread has no hardware WebGL2', () => {
+    const attempted = new Set<string>(['worker:GPU']);
+    const next = pickNextRuntimeFallback('worker', 'GPU', attempted, {
+      mainHardwareWebGL2: false,
+      offscreenWorker: true,
+    });
+    expect(next).toEqual({ mode: 'worker', delegate: 'CPU' });
+  });
+});
+
+describe('HandTracker worker frame dispatch', () => {
+  beforeEach(() => {
+    vi.stubGlobal('HTMLMediaElement', { HAVE_CURRENT_DATA: 2 });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('does not drop a waiting video frame when worker finishes after currentTime advances', () => {
+    const fakeVideo: FakeVideo = {
+      readyState: 4,
+      videoWidth: 640,
+      videoHeight: 480,
+      currentTime: 1.0,
+      srcObject: {},
+      play: async () => {},
+    };
+    const tracker = new HandTracker(fakeVideo as unknown as HTMLVideoElement);
+    const internals = tracker as unknown as {
+      status: string;
+      stream: unknown;
+      inferenceMode: string;
+      worker: unknown;
+      workerReady: boolean;
+      workerInFlight: boolean;
+      lastVideoTime: number;
+      dispatchFrameToWorker: (nowMs: number, vw: number, vh: number) => void;
+    };
+
+    const dispatchSpy = vi.fn(() => {
+      internals.workerInFlight = true;
+    });
+    internals.status = 'ready';
+    internals.stream = {};
+    internals.inferenceMode = 'worker';
+    internals.worker = {};
+    internals.workerReady = true;
+    internals.workerInFlight = false;
+    internals.lastVideoTime = -1;
+    internals.dispatchFrameToWorker = dispatchSpy;
+
+    // Frame 1 at t=1.0 -> dispatched immediately
+    tracker.detect(1000, 1280, 720);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+
+    // Frame 2 arrives at t=1.033 while worker is still busy -> NOT dropped
+    fakeVideo.currentTime = 1.033;
+    tracker.detect(1033, 1280, 720);
+    expect(dispatchSpy).toHaveBeenCalledTimes(1);
+
+    // Worker finishes at t=1035; next rAF at t=1050 has SAME currentTime=1.033 -> dispatches immediately!
+    internals.workerInFlight = false;
+    tracker.detect(1050, 1280, 720);
+    expect(dispatchSpy).toHaveBeenCalledTimes(2);
   });
 });
