@@ -178,6 +178,8 @@ describe('HandMotionTracker Motion-Blur Prediction Boundaries', () => {
 
   it('maintains dual-hand slot identity and classifies hand distance accurately', () => {
     const tracker = new HandMotionTracker('medium', 'exact');
+    expect(tracker.getMaxHands()).toBe(1);
+    tracker.setMaxHands(2);
 
     const first = tracker.ingestDetections(
       [

@@ -97,6 +97,8 @@ export interface CalibrationSnapshot {
   subtext: string;
 }
 
+export type HandTrackingMode = 'single' | 'dual';
+
 export interface UserSettings {
   bgMode: BgMode;
   dojoTheme: DojoThemeId;
@@ -104,6 +106,8 @@ export interface UserSettings {
   sensitivity: SensitivityLevel;
   quality: QualityPreset;
   mappingMode: MappingMode;
+  /** 单人模式手部追踪数量：single(1只手，默认更省算力) / dual(2只手，支持双刀合斩) */
+  handTrackingMode: HandTrackingMode;
   /** 音效音量 0..1 */
   volume: number;
   /** 音效静音 */

@@ -215,6 +215,10 @@ export class GameEngine {
     this.pushHud(true);
   }
 
+  private getSinglePlayerNumHands(): 1 | 2 {
+    return this.settings.handTrackingMode === 'dual' ? 2 : 1;
+  }
+
   public applySettings(next: UserSettings): void {
     this.settings = { ...next };
     const sens = SENSITIVITY_PROFILES[next.sensitivity];
@@ -224,6 +228,9 @@ export class GameEngine {
     this.tracker.setIncludeSkeleton(next.showSkeleton);
     this.tracker.setModelSourceMode(next.modelSourceMode);
     void this.tracker.setQuality(next.quality);
+    if (!(this.state === 'playing' && needsFourHands(this.mode))) {
+      void this.tracker.setNumHands(this.getSinglePlayerNumHands());
+    }
 
     this.sound.setEnabled(!next.muted);
     this.sound.setVolume(next.volume);
@@ -258,7 +265,7 @@ export class GameEngine {
     this.spawner.setRng(null);
     this.sound.stopBgm();
     this.sound.setBgmIntensity(0);
-    void this.tracker.setNumHands(2);
+    void this.tracker.setNumHands(this.getSinglePlayerNumHands());
     this.setupMenuTargets();
     this.pushHud(true);
   }
@@ -449,7 +456,7 @@ export class GameEngine {
     } else {
       this.spawner.setRng(null);
     }
-    void this.tracker.setNumHands(needsFourHands(mode) ? 4 : 2);
+    void this.tracker.setNumHands(needsFourHands(mode) ? 4 : this.getSinglePlayerNumHands());
     this.sound.playStart();
     this.sound.setBgmIntensity(0);
     this.sound.startBgm();
@@ -535,7 +542,7 @@ export class GameEngine {
     this.fruits = [];
     this.comboBuckets.clear();
     this.spawner.setRng(null);
-    void this.tracker.setNumHands(2);
+    void this.tracker.setNumHands(this.getSinglePlayerNumHands());
     this.setupGameOverTargets();
     this.pushHud(true);
     this.callbacks.onGameOver?.(this.runSummary);

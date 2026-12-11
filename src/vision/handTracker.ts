@@ -170,7 +170,7 @@ export class HandTracker {
   private quality: QualityPreset = 'balanced';
   private simulatedSlowdown = false;
   private effectiveResLabel = '--';
-  private numHands: 2 | 4 = 2;
+  private numHands: 1 | 2 | 4 = 1;
 
   private motion = new HandMotionTracker('medium', 'exact');
   private adaptive = new AdaptivePerformanceController();
@@ -253,15 +253,15 @@ export class HandTracker {
     this.motion.setSensitivity(level);
   }
 
-  public getNumHands(): 2 | 4 {
+  public getNumHands(): 1 | 2 | 4 {
     return this.numHands;
   }
 
   /**
-   * 按需动态切换追踪手数：单人模式保持 2 以节省算力，双人同屏切到 4。
+   * 按需动态切换追踪手数：单人默认单手 1（可切双手 2），双人同屏切到 4。
    * Worker / 主线程均优先走 setOptions；失败时静默保持当前配置不阻断游玩。
    */
-  public async setNumHands(count: 2 | 4): Promise<void> {
+  public async setNumHands(count: 1 | 2 | 4): Promise<void> {
     if (count === this.numHands) return;
     this.numHands = count;
     this.motion.setMaxHands(count);
